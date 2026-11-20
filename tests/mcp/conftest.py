@@ -2,7 +2,7 @@
 
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
@@ -34,3 +34,17 @@ async def started_deps(monkeypatch, tmp_path) -> AsyncIterator[dict]:
             handler.close()
         logger.handlers[:] = handlers
         logger.setLevel(level)
+
+
+@pytest.fixture
+def tool_log() -> Iterator[list[dict]]:
+    """The structured entry of every tool call logged while the test runs."""
+    entries: list[dict] = []
+    handler = logging.Handler()
+    handler.emit = lambda record: entries.append(record.structured_data)
+    logger = logging.getLogger("epimemer.mcp")
+    logger.addHandler(handler)
+    try:
+        yield entries
+    finally:
+        logger.removeHandler(handler)

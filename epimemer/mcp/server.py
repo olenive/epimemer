@@ -2133,10 +2133,6 @@ async def memory_reflect(
             graph is active.
     """
     deps = ctx.lifespan_context
-    # Read for the log line only; the authoritative value is what the
-    # completion below clears, which also counts anything stored while reflect
-    # ran.
-    stores_before = await deps["storage"].get_reflect_counter()
 
     async def _do() -> tuple[dict, ResponseMeta]:
         result, meta = await tools.reflect(
@@ -2162,9 +2158,11 @@ async def memory_reflect(
         "epimemer.reflect",
         _do,
         ctx,
-        f"threshold={similarity_threshold} stores_since={stores_before}",
+        f"threshold={similarity_threshold}",
+        # The count of stores is graph state, so the log line takes it from the
+        # result, which is built inside the call's turn and past the graph gate.
         lambda r, m: (
-            f"pairs={len(r['similar_pairs'])} "
+            f"stores_since={r['stores_since_last_reflect']} pairs={len(r['similar_pairs'])} "
             f"pending={len(r['pending_review'])} relations={len(r['similar_relations'])}"
             # A cut response should say so where the operator reads, not only
             # where the agent does.

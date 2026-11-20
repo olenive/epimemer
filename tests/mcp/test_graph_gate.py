@@ -205,6 +205,36 @@ class TestTheGateItself:
         assert "refused" not in result
 
 
+class TestARefusedReflectReadsNothing:
+    async def test_a_wrong_graph_reflect_reads_no_counter(self, server):
+        """The count of stores is graph state, so a `reflect` naming another
+        graph must be refused before it is read."""
+        srv, deps = server
+        storage = deps["storage"]
+        read = storage.get_reflect_counter
+        reads: list[str] = []
+
+        async def counting() -> int:
+            reads.append(storage.current_database)
+            return await read()
+
+        storage.get_reflect_counter = counting
+
+        result = await _call(srv, "reflect", expected_graph="field-notes")
+
+        assert "refused" in result
+        assert reads == []
+
+    async def test_the_log_line_carries_the_count_the_reflect_cleared(self, server, tool_log):
+        srv, deps = server
+        await deps["storage"].bump_reflect_counter()
+
+        await _call(srv, "reflect", expected_graph="default")
+
+        entry = next(e for e in tool_log if e["tool_name"] == "epimemer.reflect")
+        assert "stores_since=1" in entry["output_summary"]
+
+
 class TestEveryContentToolIsGated:
     """An oracle over the registry, not a list.
 

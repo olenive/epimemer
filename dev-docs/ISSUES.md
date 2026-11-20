@@ -247,26 +247,6 @@ assert `graph_as_of` at an instant inside the archived spell leaves it out.
 
 ---
 
-### `reflect` reads its counter before the call takes its turn
-
-`memory_reflect` in `epimemer/mcp/server.py` calls `get_reflect_counter()`
-before it enters `_run_with_timeout`, so the read happens outside the call's
-turn over the active graph and before the wrong-graph check.
-
-**Why it matters:** a `reflect` that names the wrong graph still reads the
-active graph's counter before it is refused.
-
-**Files:** `memory_reflect` in `epimemer/mcp/server.py`; move the read inside
-the function handed to `_run_with_timeout`.
-
-**Guarding tests:** `tests/mcp/test_tools.py`: call `reflect` with an
-`expected_graph` that is not the active one, on a storage that records each
-counter read, and assert none was made.
-
-**Verify:** `uv run python -m pytest tests/mcp -q`.
-
----
-
 ### A write refused for its judge is missing from the tool log
 
 The four refusals `_judge_for_write` builds in `epimemer/mcp/server.py` (wrong
