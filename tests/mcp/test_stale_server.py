@@ -247,7 +247,9 @@ def _judge_claimed_elsewhere() -> dict:
 
 
 async def _refusal(ctx, expected_graph: str = "default", **kwargs) -> dict:
-    judge, refused = await server._judge_for_write(ctx, expected_graph, **kwargs)
+    judge, refused = await server._judge_for_write(
+        ctx, expected_graph, **kwargs, tool_name="epimemer.update"
+    )
     assert judge is None and refused is not None
     return json.loads(refused)
 

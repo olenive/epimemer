@@ -347,6 +347,20 @@ class TestAWriteFromAChangedSeatIsRefused:
 
         assert "the model was claude-fable-5-1 and is now claude-opus-5-5" in refused["error"]
 
+    async def test_the_refusal_is_in_the_tool_log(self, storage, embedder, seated, tool_log):
+        ctx, directory = seated
+        await storage.set_approved_agent_ids(["critic"])
+        await _claim(ctx, "critic")
+        node = await _fact(storage, embedder, "the bridge opened in 1932")
+        _record_model(directory, "claude-opus-5-5")
+        tool_log.clear()
+
+        await _update(ctx, node.id, "the bridge opened in March 1932")
+
+        (entry,) = tool_log
+        assert entry["tool_name"] == "epimemer.update"
+        assert "the model was claude-fable-5-1 and is now claude-opus-5-5" in entry["error"]
+
     async def test_known_to_unknown_refuses(self, storage, embedder, seated):
         ctx, directory = seated
         await storage.set_approved_agent_ids(["critic"])

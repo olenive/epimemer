@@ -337,7 +337,8 @@ thread.
 5. Write tests in `tests/pipelines/test_your_pipeline.py`
 6. If it needs an MCP tool: add the function to `mcp/tools.py`, register it in
    `mcp/server.py`, give it `expected_graph` (see *The active graph holds
-   still*) and, if it calls `_judge_for_write`, `judge_token`
+   still*) and, if it calls `_judge_for_write`, `judge_token` and the tool's
+   own name for the gate to log a refusal under
 
 ## Adding a new storage backend
 

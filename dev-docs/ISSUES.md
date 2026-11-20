@@ -247,26 +247,6 @@ assert `graph_as_of` at an instant inside the archived spell leaves it out.
 
 ---
 
-### A write refused for its judge is missing from the tool log
-
-The four refusals `_judge_for_write` builds in `epimemer/mcp/server.py` (wrong
-graph, unknown token, changed seat, judge required) return before
-`_run_with_timeout`, so they skip the tool log and the retrieval record.
-
-**Why it matters:** the log is how a session that went wrong is read back, and
-these refusals are among the calls it most needs to show.
-
-**Files:** `_judge_for_write` and the 27 write tools that return its refusal,
-in `epimemer/mcp/server.py`; log the refusal where it is built, or move the
-gate inside the wrapper.
-
-**Guarding tests:** `tests/mcp/test_require_judge.py`: refuse a write and
-assert the tool log names the tool and the refusal.
-
-**Verify:** `uv run python -m pytest tests/mcp -q`.
-
----
-
 ## Older carry-overs (open, low priority)
 
 - **No retroactive repair of old graphs.** Fixes apply to new operations;

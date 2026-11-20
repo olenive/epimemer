@@ -12,6 +12,8 @@ tool to this value as a bug rather than a convenience.
 blank means unknown, and for many graphs it does not matter who judged.
 """
 
+import json
+
 import pytest
 
 from epimemer.core.types import (
@@ -23,6 +25,7 @@ from epimemer.core.types import (
 from epimemer.embeddings.mock import MockEmbeddingProvider
 from epimemer.mcp import tools
 from epimemer.mcp.config import ServerConfig
+from epimemer.mcp.retrieval_records import new_record_log, records_of
 from epimemer.mcp.server import new_connection_state
 from epimemer.storage.protocol import resolve_require_judge
 
@@ -257,6 +260,8 @@ class TestTheGateAtTheBoundary:
             self.lifespan_context = {
                 "storage": storage,
                 "config": config,
+                "event_bus": None,
+                "retrievals": new_record_log(),
                 "connection_state": connection_state,
                 "version": "test",
                 "read_installed_version": lambda: None,
@@ -266,7 +271,7 @@ class TestTheGateAtTheBoundary:
         from epimemer.mcp.server import _judge_for_write
 
         judge, refused = await _judge_for_write(
-            self._Ctx(storage, config), storage.current_database
+            self._Ctx(storage, config), storage.current_database, tool_name="epimemer.update"
         )
 
         assert judge is None and refused is None
@@ -277,7 +282,7 @@ class TestTheGateAtTheBoundary:
         await storage.set_require_judge(True)
 
         judge, refused = await _judge_for_write(
-            self._Ctx(storage, config), storage.current_database
+            self._Ctx(storage, config), storage.current_database, tool_name="epimemer.update"
         )
 
         assert judge is None
@@ -290,7 +295,9 @@ class TestTheGateAtTheBoundary:
         await storage.set_approved_agent_ids(["critic"])
         ctx = self._Ctx(storage, config, stored=CRITIC.model_dump(mode="json"))
 
-        judge, refused = await _judge_for_write(ctx, storage.current_database)
+        judge, refused = await _judge_for_write(
+            ctx, storage.current_database, tool_name="epimemer.update"
+        )
 
         assert judge == CRITIC and refused is None
 
@@ -305,7 +312,9 @@ class TestTheGateAtTheBoundary:
 
         await storage.set_require_judge(True)
 
-        judge, refused = await _judge_for_write(self._Ctx(storage, config), "somewhere-else")
+        judge, refused = await _judge_for_write(
+            self._Ctx(storage, config), "somewhere-else", tool_name="epimemer.update"
+        )
 
         assert judge is None
         assert refused is not None
@@ -327,7 +336,7 @@ class TestTheGateAtTheBoundary:
         ctx = self._Ctx(storage, config, stored=CRITIC.model_dump(mode="json"))
 
         with caplog.at_level(logging.WARNING):
-            await _judge_for_write(ctx, "somewhere-else")
+            await _judge_for_write(ctx, "somewhere-else", tool_name="epimemer.update")
 
         assert "not approved" not in caplog.text
 
@@ -340,7 +349,9 @@ class TestTheGateAtTheBoundary:
         await storage.set_approved_agent_ids(["someone-else"])
         ctx = self._Ctx(storage, config, stored=CRITIC.model_dump(mode="json"))
 
-        judge, refused = await _judge_for_write(ctx, storage.current_database)
+        judge, refused = await _judge_for_write(
+            ctx, storage.current_database, tool_name="epimemer.update"
+        )
 
         assert judge is None and refused is not None
 
@@ -349,9 +360,105 @@ class TestTheGateAtTheBoundary:
 
         strict = ServerConfig(storage_backend="memory", require_judge=True)
 
-        _, refused = await _judge_for_write(self._Ctx(storage, strict))
+        _, refused = await _judge_for_write(self._Ctx(storage, strict), tool_name="epimemer.update")
 
         assert refused is not None
+
+
+class TestARefusedWriteIsInTheToolLog:
+    """The log is how a session that went wrong is read back, and a write the
+    gate refused is one of the calls it most needs to show."""
+
+    _Ctx = TestTheGateAtTheBoundary._Ctx
+
+    async def test_a_wrong_graph(self, storage, config, tool_log):
+        from epimemer.mcp.server import _judge_for_write
+
+        ctx = self._Ctx(storage, config)
+
+        _, refused = await _judge_for_write(ctx, "somewhere-else", tool_name="epimemer.segment")
+
+        (entry,) = tool_log
+        assert entry["tool_name"] == "epimemer.segment"
+        assert "somewhere-else" in entry["output_summary"]
+        assert entry["error"] is None
+        # Kept as the boundary keeps the same refusal on a read.
+        (record,) = records_of(ctx.lifespan_context["retrievals"])
+        assert record.tool == "epimemer.segment"
+        assert record.response_text == refused
+
+    async def test_a_token_this_session_never_issued(self, storage, config, tool_log):
+        from epimemer.mcp.server import _judge_for_write
+
+        await _judge_for_write(
+            self._Ctx(storage, config),
+            storage.current_database,
+            judge_token="not-a-token",
+            tool_name="epimemer.update",
+        )
+
+        (entry,) = tool_log
+        assert entry["tool_name"] == "epimemer.update"
+        assert entry["input_summary"] == "judge_token=given"
+        assert "judge_token is not one this session issued" in entry["error"]
+        assert "not-a-token" not in json.dumps(entry)
+
+    async def test_a_graph_that_requires_a_judge(self, storage, config, tool_log):
+        from epimemer.mcp.server import _judge_for_write
+
+        await storage.set_require_judge(True)
+
+        await _judge_for_write(
+            self._Ctx(storage, config), storage.current_database, tool_name="epimemer.link"
+        )
+
+        (entry,) = tool_log
+        assert entry["tool_name"] == "epimemer.link"
+        assert entry["input_summary"] == "judge_token=absent"
+        assert "claim_agent" in entry["error"]
+
+    async def test_a_write_that_passes_the_gate_is_logged_once_by_the_call(
+        self, storage, config, tool_log
+    ):
+        from epimemer.mcp.server import _judge_for_write
+
+        await _judge_for_write(
+            self._Ctx(storage, config), storage.current_database, tool_name="epimemer.link"
+        )
+
+        assert tool_log == []
+
+    def test_every_write_tool_names_itself_to_the_gate(self):
+        """The gate logs under the name it is handed, so each tool hands it the
+        name its own call is logged under."""
+        import ast
+        import inspect
+
+        from epimemer.mcp import server
+
+        def named(call: ast.Call, function: str) -> bool:
+            return isinstance(call.func, ast.Name) and call.func.id == function
+
+        mismatched = []
+        gated = 0
+        for node in ast.walk(ast.parse(inspect.getsource(server))):
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
+            gates = [c for c in calls if named(c, "_judge_for_write")]
+            runs = [c for c in calls if named(c, "_run_with_timeout")]
+            if not gates:
+                continue
+            gated += 1
+            to_gate = {
+                ast.literal_eval(k.value) for c in gates for k in c.keywords if k.arg == "tool_name"
+            }
+            to_run = {ast.literal_eval(c.args[0]) for c in runs}
+            if to_gate != to_run or len(to_gate) != 1:
+                mismatched.append((node.name, sorted(to_gate), sorted(to_run)))
+
+        assert gated > 0
+        assert mismatched == []
 
 
 class TestAClaimReachesTheNextWrite:
@@ -369,5 +476,7 @@ class TestAClaimReachesTheNextWrite:
         await _bind_judge(ctx, CRITIC)
 
         assert ctx.lifespan_context["connection_state"]["judge"]["agent_id"] == "critic"
-        judge, refused = await _judge_for_write(ctx, storage.current_database)
+        judge, refused = await _judge_for_write(
+            ctx, storage.current_database, tool_name="epimemer.update"
+        )
         assert judge == CRITIC and refused is None

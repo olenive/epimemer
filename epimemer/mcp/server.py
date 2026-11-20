@@ -668,7 +668,9 @@ async def memory_segment(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.segment"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -734,7 +736,9 @@ async def memory_resegment(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.resegment"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -951,7 +955,9 @@ async def memory_store_decomposition(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.store_decomposition"
+    )
     if refused is not None:
         return refused
 
@@ -1212,7 +1218,9 @@ async def memory_link(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.link"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1284,7 +1292,9 @@ async def memory_update(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.update"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1346,7 +1356,9 @@ async def memory_rename_topic(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.rename_topic"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1402,7 +1414,9 @@ async def memory_supersede_by(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.supersede_by"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1465,7 +1479,9 @@ async def memory_judge_importance(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.judge_importance"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1581,7 +1597,9 @@ async def memory_record_contradiction(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.record_contradiction"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1627,7 +1645,9 @@ async def memory_record_variant(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.record_variant"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1698,7 +1718,9 @@ async def memory_merge_facts(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.merge_facts"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1771,7 +1793,9 @@ async def memory_merge_inferences(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.merge_inferences"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -1839,7 +1863,9 @@ async def memory_reverse_merge(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.reverse_merge"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -2410,7 +2436,9 @@ async def memory_apply_reflection(
     entry and comes back in the matching `*_refused` list.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.apply_reflection"
+    )
     if refused is not None:
         return refused
 
@@ -2556,7 +2584,9 @@ async def epimemer_reopen(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.reopen"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -2727,7 +2757,9 @@ async def epimemer_apply_review(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.apply_review"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -2802,7 +2834,9 @@ async def epimemer_rejudge(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.rejudge"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -2867,7 +2901,9 @@ async def memory_reassign_metacontext(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.reassign_metacontext"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -2933,7 +2969,9 @@ async def memory_correct_interval(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.correct_interval"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3306,7 +3344,9 @@ async def memory_describe_relation(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.describe_relation"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3396,7 +3436,9 @@ async def memory_restore(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.restore"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3713,7 +3755,9 @@ async def memory_order_timepoints(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.order_timepoints"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3797,7 +3841,12 @@ async def memory_resolve_temporal_contradiction(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx,
+        expected_graph,
+        judge_token=judge_token,
+        tool_name="epimemer.resolve_temporal_contradiction",
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3859,7 +3908,9 @@ async def memory_merge_timepoints(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.merge_timepoints"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -3947,7 +3998,9 @@ async def memory_add_recurrence(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.add_recurrence"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -4011,7 +4064,9 @@ async def memory_end_recurrence(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx, expected_graph, judge_token=judge_token, tool_name="epimemer.end_recurrence"
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -4076,7 +4131,12 @@ async def memory_record_recurrence_exception(
             your judge.
     """
     deps = ctx.lifespan_context
-    judge, refused = await _judge_for_write(ctx, expected_graph, judge_token=judge_token)
+    judge, refused = await _judge_for_write(
+        ctx,
+        expected_graph,
+        judge_token=judge_token,
+        tool_name="epimemer.record_recurrence_exception",
+    )
     if refused is not None:
         return refused
     return await _run_with_timeout(
@@ -4736,7 +4796,11 @@ async def _remember_judge_confirmed(ctx: Context, agent_id: str) -> None:
 
 
 async def _judge_for_write(
-    ctx: Context, expected_graph: str | None = None, *, judge_token: str | None = None
+    ctx: Context,
+    expected_graph: str | None = None,
+    *,
+    judge_token: str | None = None,
+    tool_name: str,
 ) -> tuple[JudgeRef | None, str | None]:
     """The judge for this write, or the refusal to return instead of doing it.
 
@@ -4790,27 +4854,39 @@ async def _judge_for_write(
     backstop for the tools that never come through here.
     """
     # A refusal from here is the whole of the call, so its latency is the time
-    # this check took, measured as the choke point measures a tool's, and it
-    # carries the stale-server warning the choke point would have added.
+    # this check took, measured as the choke point measures a tool's, it
+    # carries the stale-server warning the choke point would have added, and it
+    # is written to the tool log here, under the name of the tool that asked.
+    # The log line says whether a token came with the call and never the token.
     start = time.monotonic()
     deps = ctx.lifespan_context
+    gate_input = f"judge_token={'absent' if judge_token is None else 'given'}"
+
+    def refuse(error: str) -> tuple[None, str]:
+        latency = _elapsed_ms(start)
+        _log(tool_name, gate_input, "REFUSED", ResponseMeta(latency_ms=latency), error=error)
+        return None, _error_response(error, latency, _stale_warning(deps))
+
     mismatch = tools.wrong_graph(deps["storage"], expected_graph)
     if mismatch is not None:
         result, meta = mismatch
-        return None, _build_response(result, meta, _elapsed_ms(start), _stale_warning(deps))
+        response = _build_response(result, meta, _elapsed_ms(start), _stale_warning(deps))
+        # Logged and recorded as the boundary does its own wrong-graph refusal,
+        # so the same refusal reads the same from a write as from a read.
+        _log(tool_name, gate_input, _wrong_graph_summary(result, meta), meta)
+        await _record_response(deps, tool_name, gate_input, response, meta)
+        return None, response
     if judge_token is None:
         stored = await _judge_state(ctx)
     else:
         tokens = await _judge_tokens(ctx)
         if judge_token not in tokens:
-            return None, _error_response(
-                _UNKNOWN_JUDGE_TOKEN, _elapsed_ms(start), _stale_warning(deps)
-            )
+            return refuse(_UNKNOWN_JUDGE_TOKEN)
         stored = tokens[judge_token]
     if stored is not None:
         refusal = _changed_seat_refusal(stored, _current_seat(ctx))
         if refusal is not None:
-            return None, _error_response(refusal, _elapsed_ms(start), _stale_warning(deps))
+            return refuse(refusal)
     judge = await _approved_judge(ctx, stored)
     if judge is not None:
         return judge, None
@@ -4820,10 +4896,8 @@ async def _judge_for_write(
         return None, None
     storage = deps["storage"]
     approved = await storage.get_approved_agent_ids()
-    return None, _error_response(
-        tools.judge_required_reason(tools.approved_labels(approved, await storage.list_agents())),
-        _elapsed_ms(start),
-        _stale_warning(deps),
+    return refuse(
+        tools.judge_required_reason(tools.approved_labels(approved, await storage.list_agents()))
     )
 
 

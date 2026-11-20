@@ -79,7 +79,9 @@ class TestAWriteRefusedBeforeItRan:
 
         monkeypatch.setattr(server, "_judge_tokens", _slow_tokens)
 
-        judge, refused = await server._judge_for_write(_ctx(), "default", judge_token="not-a-token")
+        judge, refused = await server._judge_for_write(
+            _ctx(), "default", judge_token="not-a-token", tool_name="epimemer.update"
+        )
 
         assert judge is None
         payload = json.loads(refused)
@@ -95,7 +97,9 @@ class TestAWriteRefusedBeforeItRan:
 
         monkeypatch.setattr(tools, "wrong_graph", _slow_gate)
 
-        judge, refused = await server._judge_for_write(_ctx(), "another-graph")
+        judge, refused = await server._judge_for_write(
+            _ctx(), "another-graph", tool_name="epimemer.update"
+        )
 
         assert judge is None
         payload = json.loads(refused)
