@@ -4,6 +4,29 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] — 2026-11-21
+
+### Added
+
+- A settings file. An `epimemer.toml` in the project directory names the
+  storage backend, the SurrealDB URL and namespace, the SQLite directory and
+  the graph, and the server and the `epimemer` command both read it when
+  started there, so a command typed in that directory reaches the server's
+  store with nothing repeated. `EPIMEMER_CONFIG` names a file elsewhere. A
+  variable wins over the file, and every other setting stays in the
+  environment.
+
+### Fixed
+
+- An `epimemer` command run with no backend named says so, and leads with the
+  command as typed and the server's settings in front of it. It used to say
+  the server was in-memory and offer only `EPIMEMER_APPROVED_AGENTS`.
+- The `EPIMEMER_APPROVED_AGENTS` line that `epimemer agents confirm` suggests
+  quotes a name with spaces in it.
+- A write refused for its judge appears in the tool log.
+- A `reflect` that names another graph is refused before it reads that graph's
+  count of stores.
+
 ## [0.5.1] — 2026-11-19
 
 ### Changed

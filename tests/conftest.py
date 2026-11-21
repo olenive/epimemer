@@ -66,3 +66,22 @@ async def storage(request, tmp_path):
     else:
         async with clean_postgres_store() as store:
             yield await _set_up(store)
+
+
+@pytest.fixture(scope="session")
+def _no_settings_file(tmp_path_factory):
+    path = tmp_path_factory.mktemp("settings") / "epimemer.toml"
+    path.write_text("")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _settings_come_from_the_test(_no_settings_file, monkeypatch):
+    """Point every test at an empty settings file.
+
+    A checkout may hold an `epimemer.toml` of its owner's, naming a real
+    graph, and a test that read it would run against that graph. Naming a file
+    passes over the one in the working directory. A test about finding the
+    file removes the variable.
+    """
+    monkeypatch.setenv("EPIMEMER_CONFIG", str(_no_settings_file))

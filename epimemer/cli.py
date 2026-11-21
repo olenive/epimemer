@@ -35,6 +35,7 @@ import asyncio
 import json
 import os
 import secrets
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -57,7 +58,13 @@ from epimemer.core.types import (
     retired_at,
     serving_agents,
 )
-from epimemer.mcp.config import ServerConfig, create_storage, load_config
+from epimemer.mcp.config import (
+    SETTINGS_FILE_NAME,
+    ConfigFileError,
+    ServerConfig,
+    create_storage,
+    load_config,
+)
 from epimemer.mcp.tools import (
     approved_labels,
     delete_judge,
@@ -72,13 +79,32 @@ from epimemer.storage.protocol import SchemaTooNew, StorageBackend, resolve_requ
 from epimemer.storage.surrealdb_adapter import is_embedded_url
 
 
-def unreachable_store(config: ServerConfig) -> str | None:
+def unreachable_store(config: ServerConfig, *, unset_command: str | None = None) -> str | None:
     """Why this command cannot reach the server's store, or None if it can.
 
     Prose rather than a flag, and returned rather than raised, because the two
     ways to fail here look identical from the outside and want different
     advice.
+
+    `unset_command` is the command as it was typed, given when no backend was
+    named for it. A server holds its settings in the client's registration, so
+    a command typed in a terminal has none of them and lands on the in-memory
+    default: the likely fix is to repeat them, and the reason says so.
     """
+    if config.storage_backend == "memory" and unset_command is not None:
+        return (
+            "No storage backend is named for this command, so it is using the "
+            "in-memory store, which lives inside a server process: nothing "
+            "written here reaches a server.\n\n"
+            "If your server keeps its graph in SurrealDB, SQLite or Postgres, "
+            "give this command the EPIMEMER_ settings the server was "
+            "registered with. For a SurrealDB server:\n"
+            "    EPIMEMER_STORAGE_BACKEND=surrealdb "
+            "EPIMEMER_SURREALDB_URL=ws://localhost:8000/rpc "
+            f"{unset_command}\n"
+            f"A {SETTINGS_FILE_NAME} in the project directory holds those "
+            f"settings for the server and for this command alike."
+        )
     if config.storage_backend == "memory":
         return (
             "This server uses the in-memory backend, which lives inside the "
@@ -102,14 +128,21 @@ def unreachable_store(config: ServerConfig) -> str | None:
     return None
 
 
-def _embedded_advice(reason: str, agent_id: str | None, action: str) -> str:
+def _embedded_advice(
+    reason: str, agent_id: str | None, action: str, *, backend_unset: bool = False
+) -> str:
     """What to do instead, named for the thing the user was trying to do.
 
     Each refused command has its own way forward: approving an id and requiring
     a judge each have an environment variable the server reads at start, and
     the others have none, so one generic message would send most of its readers
     the wrong way.
+
+    With no backend named, the reason already gives the likely fix, and what
+    follows is marked as the answer for a server that does run in memory.
     """
+    if backend_unset:
+        reason = f"{reason}\n\nIf the server does run on the in-memory store:"
     if action == "backfill":
         # The one command here whose refusal costs nothing, and the message has
         # to say so — otherwise a user reads it as a graph they cannot fix.
@@ -167,7 +200,7 @@ def _embedded_advice(reason: str, agent_id: str | None, action: str) -> str:
             f"before starting the server. It applies to every graph this server "
             f"opens, which a per-graph setting written here would not."
         )
-    ids = agent_id or "<id>"
+    ids = shlex.quote(agent_id) if agent_id else "<id>"
     return (
         f"{reason}\n\n"
         f"Approve the id where the server will read it instead — set\n"
@@ -1383,7 +1416,15 @@ def main(argv: list[str] | None = None) -> int:
             opener=open_https,
         )
 
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigFileError as refused:
+        print(str(refused), file=sys.stderr)
+        return 2
+    # The command as typed, kept only when neither the environment nor a
+    # settings file named a backend for it.
+    typed = shlex.join(["epimemer", *(sys.argv[1:] if argv is None else argv)])
+    unset_command = None if "storage_backend" in config.model_fields_set else typed
 
     if args.action in (
         "confirm",
@@ -1396,10 +1437,15 @@ def main(argv: list[str] | None = None) -> int:
         "declare",
         "repair",
     ):
-        unreachable = unreachable_store(config)
+        unreachable = unreachable_store(config, unset_command=unset_command)
         if unreachable is not None:
             print(
-                _embedded_advice(unreachable, getattr(args, "agent_id", None), args.action),
+                _embedded_advice(
+                    unreachable,
+                    getattr(args, "agent_id", None),
+                    args.action,
+                    backend_unset=unset_command is not None,
+                ),
                 file=sys.stderr,
             )
             return 2
@@ -1430,7 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
         # running. What the note is for: an embedded store opened from out here
         # is an empty one, so exporting it writes an empty bundle and importing
         # into it throws the graph away at exit.
-        unreachable = unreachable_store(config)
+        unreachable = unreachable_store(config, unset_command=unset_command)
         if unreachable is not None:
             print(f"Note: {unreachable}\n", file=sys.stderr)
         if args.action == "list":
@@ -1468,7 +1514,7 @@ def main(argv: list[str] | None = None) -> int:
     # Listing an embedded store is not wrong, only empty — it opens a store
     # nobody has written to. Saying so beats printing "(none)" as though it
     # were the server's answer.
-    unreachable = unreachable_store(config)
+    unreachable = unreachable_store(config, unset_command=unset_command)
     if unreachable is not None:
         print(f"Note: {unreachable}\n", file=sys.stderr)
     return _printed(config, args.graph, _list)

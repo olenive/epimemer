@@ -89,6 +89,9 @@ has the full configuration and the canonical tool table.
 Persistent storage is one of three backends: a
 [SurrealDB](https://surrealdb.com) server, a SQLite file per graph with
 nothing to run, or a Postgres database for a graph several people share.
+Each is set below with `-e` variables on the registration. The backend and
+graph can live in an [`epimemer.toml`](#configuration) in the project
+directory instead, which the `epimemer` command reads too.
 
 ### SurrealDB: a server you run
 
@@ -190,9 +193,9 @@ decisions are recorded under. A client with an approval prompt asks you;
 otherwise approve the name yourself:
 
 ```bash
-# A persistent backend: repeat the variables the server was registered with
-EPIMEMER_STORAGE_BACKEND=sqlite EPIMEMER_GRAPH=default \
-  epimemer agents confirm "<name>"
+# A persistent backend: from the directory holding epimemer.toml, or with
+# the variables the server was registered with in front
+epimemer agents confirm "<name>"
 
 # In-memory storage: register the server with the name approved
 claude mcp add epimemer -e EPIMEMER_APPROVED_AGENTS="<name>" -- epimemer serve
@@ -216,10 +219,25 @@ also keeps the cache warm.
 
 ## Configuration
 
-All configuration is via `EPIMEMER_` environment variables:
+Configuration is `EPIMEMER_` environment variables. Those that say where a
+graph lives can go in an `epimemer.toml` in the project directory instead,
+which the server and the `epimemer` command both read when started there:
+
+```toml
+storage_backend = "surrealdb"
+surrealdb_url = "ws://localhost:8000/rpc"
+graph = "my-project"
+```
+
+The keys are `storage_backend`, `surrealdb_url`, `surrealdb_namespace`,
+`sqlite_dir` and `graph`: each variable's name without the prefix. A variable
+wins over the file. Every other setting, credentials and approved judges
+included, is read from the environment alone, and a file that names one is
+refused.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `EPIMEMER_CONFIG` | (empty) | A settings file to read in place of `epimemer.toml` in the working directory, for a client that starts the server somewhere else |
 | `EPIMEMER_STORAGE_BACKEND` | `memory` | `memory`, `surrealdb`, `sqlite` or `postgres` |
 | `EPIMEMER_SURREALDB_URL` | `ws://localhost:8000/rpc` | SurrealDB connection URL |
 | `EPIMEMER_SURREALDB_USER` | `root` | SurrealDB username |

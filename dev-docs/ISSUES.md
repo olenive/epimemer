@@ -148,15 +148,20 @@ world-change that copies two edges in one step numbers them in read order, so
 their ids come out swapped (seed 29 step 30). SQLite and Postgres match the
 oracle on fifty seeds with those exclusions off.
 
-**Smallest fix.** Decide the key first: at least `(src, dst, type, label)`,
-with a retired edge never outranking a live one, and a timelink's timepoint
-part of its identity. Then one rule in `pipelines/graph_construction/versioning.py`
+**The rule, decided 2026-11-20.** Two re-pointed edges are the same edge when
+they agree on source, target, type and label, and, for a timelink, on the
+timepoint or recurrence named in its metadata. When a live edge and a retired
+one collide, the live one survives. The survivor takes the other edge's
+metadata: a key held by only one edge is carried over, lists are joined in
+time order, and where both hold a different single value the survivor's stays
+and the other goes into a `collapsed_from` entry on the survivor, with the
+dropped edge's id, judge and creation time. Validity periods are merged as
+they are today.
+
+**Smallest fix.** One rule in `pipelines/graph_construction/versioning.py`
 that every backend's migration follows, and the SurrealDB migration brought to
 the same order and the same collapse on correction. The differential test's
 excluded operations go back into the menu as the proof.
-
-**Decision needed.** The key. Whether `metadata` ever distinguishes two edges
-worth keeping, or only the label and the timepoint do.
 
 **Trigger.** A graph that merges nodes carrying several timelinks or several
 labelled relations to one neighbour, which any graph built with the timeline
@@ -187,29 +192,41 @@ connection.
 
 ### A past snapshot loses a merge survivor once the merge is reversed
 
-⏸ **Deferred**, decision stated below.
+🟡 **Open.**
 
-`reverse_merge` deletes the survivor, the one deletion of a single node there
-is. `graph_as_of` reads the nodes that exist now, so a snapshot taken at an
-instant between the merge and its reversal shows neither the sources, which
-were retired as merged for that spell, nor the survivor, which is gone. The
-graph held the claim then, and the snapshot says it held nothing.
+**What breaks.** `reverse_merge` deletes the survivor, the one deletion of a
+single node there is. `graph_as_of` reads the nodes that exist now, so a
+snapshot taken at an instant between the merge and its reversal shows neither
+the sources, which were retired as merged for that spell, nor the survivor,
+which is gone. The graph held the claim then, and the snapshot says it held
+nothing.
 
 **Why it matters:** *what did we believe on date X* gives a wrong answer for
 any claim merged before X and un-merged after it.
 
-**Files:** `reverse_merge_tx` in each `epimemer/storage/` adapter;
-`was_active_at` in `epimemer/core/types.py`; `graph_as_of` in
-`epimemer/mcp/tools.py`.
+**The rule, decided 2026-11-21.** A reversal retires the survivor in place of
+deleting it. The node stays, with a new status, `unmerged`, and a lifecycle
+episode for the reversal, so it reads as active from the merge until the
+reversal and as retired after it. The sources return to active as they do
+today. This replaces the rule that a reversal destroys the survivor, and with
+it the one hard delete of a node.
 
-**The decision:** keep the survivor as a retired node with a lifecycle episode
-in place of deleting it, which changes the documented rule that a reversal
-destroys it, or accept the gap and say so in the `graph_as_of` description.
+**Files:** `reverse_merge_tx` and `_destroy_node` in each `epimemer/storage/`
+adapter; `NodeStatus`, `with_retirement` and `was_active_at` in
+`epimemer/core/types.py`; `graph_as_of` in `epimemer/mcp/tools.py`;
+`REVIEW_MODE.md` §7.7, which states the old rule.
+
+**The decision still open:** the edges between the survivor and its sources.
+Today the reversal deletes every edge on the survivor before deleting it, and
+`_destroy_node` refuses a node that still has one. With the survivor kept,
+those edges can stay as retired edges or go as they do now.
 
 **Guarding tests:** `tests/storage/test_storage_parity.py`, beside
 `TestTheActiveSetAtAnInstant`: merge two facts, reverse the merge, and assert
-that `query_nodes(at_time=<between the two>)` returns the survivor. It fails
-on `main` because the survivor's row no longer exists.
+that `query_nodes(at_time=<between the two>)` returns the survivor, and that a
+read of the present returns the sources and leaves the survivor out, with
+status `unmerged`. It fails on `main` because the survivor's row no longer
+exists.
 
 **Verify:** `uv run python -m pytest tests/storage tests/mcp -q`, then
 `make test-integration` and `make test-postgres`.

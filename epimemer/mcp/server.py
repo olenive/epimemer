@@ -180,6 +180,8 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[dict]:
     # "__main__", and a logger by that name is no descendant of "epimemer": it
     # would miss the handler `setup_logging` just attached and go nowhere.
     logger = logging.getLogger("epimemer.mcp.server")
+    if config.settings_file:
+        logger.info("Settings read from %s", config.settings_file)
 
     try:
         storage = create_storage(config)

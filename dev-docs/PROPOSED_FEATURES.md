@@ -160,6 +160,48 @@ factored into one function both can call.
 
 ---
 
+### A test of the first-time setup
+
+**What.** A test that does what a new user does on each storage backend: start
+in an empty directory, connect Epimemer, approve a judge, write, and read the
+write back after a restart. Every directory is temporary and every graph the
+test creates is deleted, so it can be run again.
+
+**Why.** Setup is where a new user meets the project, and no test walks it.
+The server reads its settings from the client's registration and the CLI reads
+its own from the terminal, and nothing in the suite checks that the two reach
+the same store.
+
+**Decisions taken.**
+
+- Three levels, kept apart because they cost different things:
+  1. **Server and CLI, no Claude Code.** The test starts `epimemer serve`,
+     talks to it as an MCP client and runs the `epimemer` CLI beside it: a
+     claim is refused, `agents confirm` approves, the claim succeeds, a write
+     lands, a second server start still sees it. It runs in the default suite
+     for the in-memory store and SQLite, and in `make test-integration` and
+     `make test-postgres` for the servers.
+  2. **Claude Code, no model.** `claude mcp add` in the empty directory, then
+     `claude mcp list`, which starts the server and reports whether it
+     connected. Free, and an opt-in target of its own.
+  3. **Claude Code with a model.** `claude -p` asked to claim a judge, store a
+     fact and search for it, with only the Epimemer tools allowed. It is the
+     one level that shows what an agent does when a claim is refused.
+- **Anything that costs tokens is started by a person.** Level 3 is one manual
+  target, and no suite, target or CI job runs it.
+- **The manual run is on the list of checks before a release** in
+  `CONTRIBUTING.md`, so it is run every now and then and not forgotten.
+- The test never touches the live SurrealDB server or the `epimemer`
+  namespace, and leaves nothing in the user's Claude Code configuration: it
+  passes the server with `--mcp-config` and `--strict-mcp-config`, or removes
+  the entry it added.
+
+**Cost.** Small for each level. Level 3 needs a Claude Code login.
+
+**Blockers.** None.
+
+---
+
 ### Open design questions
 
 Each is a question, not a design; whichever is picked up gets its own document

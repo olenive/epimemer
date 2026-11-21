@@ -1,10 +1,14 @@
 """Server configuration and provider factory functions.
 
-ServerConfig reads from environment variables (EPIMEMER_ prefix).
+ServerConfig reads from environment variables (EPIMEMER_ prefix), and from a
+settings file for the few settings that say where a graph lives.
 Factory functions create storage and embedding providers based on the config.
 """
 
 import os
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, field_validator, model_validator
@@ -65,6 +69,9 @@ class ServerConfig(BaseModel):
     # about them. Empty by default and refused when the backend is selected,
     # because a server's database has no local place to default to.
     postgres_dsn: str = ""
+    # The settings file this configuration was read from, empty when there
+    # was none. Carried so the server's log and a refusal can name it.
+    settings_file: str = ""
 
     embedding_provider: Literal["sentence-transformers", "mock"] = "sentence-transformers"
     embedding_model_id: str = "all-MiniLM-L6-v2"
@@ -265,46 +272,116 @@ def merge_defaults(config: ServerConfig) -> MergeSettings:
     return MergeSettings(undo_depth=config.merge_undo_depth, cycle_limit=config.merge_cycle_limit)
 
 
-def load_config() -> ServerConfig:
-    """Load server config from EPIMEMER_ environment variables."""
-    env_map = {
-        "storage_backend": "EPIMEMER_STORAGE_BACKEND",
-        "surrealdb_url": "EPIMEMER_SURREALDB_URL",
-        "surrealdb_user": "EPIMEMER_SURREALDB_USER",
-        "surrealdb_pass": "EPIMEMER_SURREALDB_PASS",
-        "surrealdb_namespace": "EPIMEMER_SURREALDB_NAMESPACE",
-        "surrealdb_database": "EPIMEMER_SURREALDB_DATABASE",
-        "sqlite_dir": "EPIMEMER_SQLITE_DIR",
-        "postgres_dsn": "EPIMEMER_POSTGRES_DSN",
-        "graph": "EPIMEMER_GRAPH",
-        "embedding_provider": "EPIMEMER_EMBEDDING_PROVIDER",
-        "embedding_model_id": "EPIMEMER_EMBEDDING_MODEL_ID",
-        "embedding_dimension": "EPIMEMER_EMBEDDING_DIMENSION",
-        "segmentation_strategy": "EPIMEMER_SEGMENTATION_STRATEGY",
-        "reflect_threshold": "EPIMEMER_REFLECT_THRESHOLD",
-        "deferral_first_wait": "EPIMEMER_DEFERRAL_FIRST_WAIT",
-        "deferral_cap": "EPIMEMER_DEFERRAL_CAP",
-        "merge_undo_depth": "EPIMEMER_MERGE_UNDO_DEPTH",
-        "merge_cycle_limit": "EPIMEMER_MERGE_CYCLE_LIMIT",
-        "backup_threshold": "EPIMEMER_BACKUP_THRESHOLD",
-        "backup_destination": "EPIMEMER_BACKUP_DESTINATION",
-        "backup_keep": "EPIMEMER_BACKUP_KEEP",
-        "approved_agents": "EPIMEMER_APPROVED_AGENTS",
-        "require_judge": "EPIMEMER_REQUIRE_JUDGE",
-        "record_retrieval": "EPIMEMER_RECORD_RETRIEVAL",
-        "importance_step": "EPIMEMER_IMPORTANCE_STEP",
-        "tool_timeout_seconds": "EPIMEMER_TOOL_TIMEOUT_SECONDS",
-        "log_level": "EPIMEMER_LOG_LEVEL",
-        "log_file": "EPIMEMER_LOG_FILE",
-        "viz_enabled": "EPIMEMER_VIZ_ENABLED",
-        "viz_host": "EPIMEMER_VIZ_HOST",
-        "viz_port": "EPIMEMER_VIZ_PORT",
-        "viz_autospawn": "EPIMEMER_VIZ_AUTOSPAWN",
-        "client_state_dir": "EPIMEMER_CLIENT_STATE_DIR",
-    }
+# The environment variable each setting is read from.
+ENV_VARIABLES = {
+    "storage_backend": "EPIMEMER_STORAGE_BACKEND",
+    "surrealdb_url": "EPIMEMER_SURREALDB_URL",
+    "surrealdb_user": "EPIMEMER_SURREALDB_USER",
+    "surrealdb_pass": "EPIMEMER_SURREALDB_PASS",
+    "surrealdb_namespace": "EPIMEMER_SURREALDB_NAMESPACE",
+    "surrealdb_database": "EPIMEMER_SURREALDB_DATABASE",
+    "sqlite_dir": "EPIMEMER_SQLITE_DIR",
+    "postgres_dsn": "EPIMEMER_POSTGRES_DSN",
+    "graph": "EPIMEMER_GRAPH",
+    "embedding_provider": "EPIMEMER_EMBEDDING_PROVIDER",
+    "embedding_model_id": "EPIMEMER_EMBEDDING_MODEL_ID",
+    "embedding_dimension": "EPIMEMER_EMBEDDING_DIMENSION",
+    "segmentation_strategy": "EPIMEMER_SEGMENTATION_STRATEGY",
+    "reflect_threshold": "EPIMEMER_REFLECT_THRESHOLD",
+    "deferral_first_wait": "EPIMEMER_DEFERRAL_FIRST_WAIT",
+    "deferral_cap": "EPIMEMER_DEFERRAL_CAP",
+    "merge_undo_depth": "EPIMEMER_MERGE_UNDO_DEPTH",
+    "merge_cycle_limit": "EPIMEMER_MERGE_CYCLE_LIMIT",
+    "backup_threshold": "EPIMEMER_BACKUP_THRESHOLD",
+    "backup_destination": "EPIMEMER_BACKUP_DESTINATION",
+    "backup_keep": "EPIMEMER_BACKUP_KEEP",
+    "approved_agents": "EPIMEMER_APPROVED_AGENTS",
+    "require_judge": "EPIMEMER_REQUIRE_JUDGE",
+    "record_retrieval": "EPIMEMER_RECORD_RETRIEVAL",
+    "importance_step": "EPIMEMER_IMPORTANCE_STEP",
+    "tool_timeout_seconds": "EPIMEMER_TOOL_TIMEOUT_SECONDS",
+    "log_level": "EPIMEMER_LOG_LEVEL",
+    "log_file": "EPIMEMER_LOG_FILE",
+    "viz_enabled": "EPIMEMER_VIZ_ENABLED",
+    "viz_host": "EPIMEMER_VIZ_HOST",
+    "viz_port": "EPIMEMER_VIZ_PORT",
+    "viz_autospawn": "EPIMEMER_VIZ_AUTOSPAWN",
+    "client_state_dir": "EPIMEMER_CLIENT_STATE_DIR",
+}
 
-    overrides = {}
-    for field_name, env_var in env_map.items():
+SETTINGS_FILE_NAME = "epimemer.toml"
+
+# What a settings file may name: where the graph lives, and nothing else. The
+# file is found in whatever directory a command starts in, which may be one
+# somebody else wrote, so credentials, approved judges and policy stay in the
+# environment, where only the person running the server can put them.
+FILE_SETTINGS = ("storage_backend", "surrealdb_url", "surrealdb_namespace", "sqlite_dir", "graph")
+
+
+class ConfigFileError(ValueError):
+    """A settings file that cannot be used, with every reason in the message."""
+
+
+def settings_file_path(environ: Mapping[str, str], directory: Path) -> Path | None:
+    """The settings file to read: the one `EPIMEMER_CONFIG` names, else
+    `epimemer.toml` in `directory`, else none.
+
+    A named file that is missing is refused. A server that quietly fell back
+    to its defaults would open the in-memory store and look like it worked.
+    """
+    named = environ.get("EPIMEMER_CONFIG")
+    if named:
+        path = Path(named).expanduser()
+        if not path.is_file():
+            raise ConfigFileError(f"EPIMEMER_CONFIG names {named!r}, which is not a file.")
+        return path
+    path = directory / SETTINGS_FILE_NAME
+    return path if path.is_file() else None
+
+
+def read_settings_file(path: Path) -> dict[str, str]:
+    """The settings `path` names, refused whole if any line of it is wrong.
+
+    The message names keys and never values: a password put here by mistake
+    should not travel on into a log.
+    """
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as unreadable:
+        raise ConfigFileError(f"{path} could not be read: {unreadable}") from unreadable
+    problems = []
+    for key, value in data.items():
+        if key in FILE_SETTINGS:
+            if not isinstance(value, str):
+                problems.append(f"`{key}` must be text in quotes")
+        elif key in ENV_VARIABLES:
+            problems.append(
+                f"`{key}` is not read from a settings file; set {ENV_VARIABLES[key]} "
+                f"in the environment"
+            )
+        else:
+            problems.append(f"`{key}` is not a setting")
+    if problems:
+        raise ConfigFileError(
+            f"{path} cannot be used: {'; '.join(problems)}. A settings file says "
+            f"where the graph lives, with these keys: {', '.join(FILE_SETTINGS)}."
+        )
+    return data
+
+
+def load_config() -> ServerConfig:
+    """Load server config from the settings file and EPIMEMER_ environment
+    variables. A variable wins over the file.
+
+    Read once, when the process starts, and passed on as a value.
+    """
+    overrides: dict = {}
+    settings_file = settings_file_path(os.environ, Path.cwd())
+    if settings_file is not None:
+        overrides.update(read_settings_file(settings_file))
+        overrides["settings_file"] = str(settings_file)
+
+    for field_name, env_var in ENV_VARIABLES.items():
         value = os.environ.get(env_var)
         if value is not None:
             overrides[field_name] = value

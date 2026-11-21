@@ -94,6 +94,56 @@ class TestWhereThisCommandCannotReach:
         # the dead end one step later.
         assert "EPIMEMER_APPROVED_AGENTS=critic" in err
 
+    def test_a_command_with_no_backend_set_says_so_and_leads_with_the_settings(
+        self, capsys, monkeypatch
+    ):
+        """The server holds its settings in the client's registration, so a
+        command typed in a terminal has none of them and falls back to the
+        in-memory store. The likely fix is to repeat them, and it comes before
+        the remedy for a server that does run in memory."""
+        monkeypatch.delenv("EPIMEMER_STORAGE_BACKEND", raising=False)
+
+        code = main(["agents", "confirm", "Game Dev Judge", "--graph", "tactics"])
+
+        err = capsys.readouterr().err
+        assert code == 2
+        assert "No storage backend is named" in err
+        assert "This server uses" not in err
+        # The command as it was typed, with the settings in front of it.
+        repeated = (
+            "EPIMEMER_STORAGE_BACKEND=surrealdb "
+            "EPIMEMER_SURREALDB_URL=ws://localhost:8000/rpc "
+            "epimemer agents confirm 'Game Dev Judge' --graph tactics"
+        )
+        assert repeated in err
+        assert err.index(repeated) < err.index("EPIMEMER_APPROVED_AGENTS=")
+
+    def test_a_name_with_spaces_is_quoted_in_the_variable_it_suggests(self, capsys, monkeypatch):
+        """The line is there to be pasted, and a shell splits an unquoted
+        value at its spaces."""
+        monkeypatch.setenv("EPIMEMER_STORAGE_BACKEND", "memory")
+
+        main(["agents", "confirm", "Game Dev Judge"])
+
+        assert "EPIMEMER_APPROVED_AGENTS='Game Dev Judge'" in capsys.readouterr().err
+
+    def test_a_backend_named_as_in_memory_is_not_called_unset(self, capsys, monkeypatch):
+        monkeypatch.setenv("EPIMEMER_STORAGE_BACKEND", "memory")
+
+        main(["agents", "confirm", "critic"])
+
+        assert "No storage backend is named" not in capsys.readouterr().err
+
+    def test_listing_with_no_backend_set_notes_the_settings_too(self, capsys, monkeypatch):
+        monkeypatch.delenv("EPIMEMER_STORAGE_BACKEND", raising=False)
+
+        code = main(["agents", "list"])
+
+        captured = capsys.readouterr()
+        assert code == 0
+        assert "No storage backend is named" in captured.err
+        assert "EPIMEMER_STORAGE_BACKEND=surrealdb" in captured.err
+
     def test_listing_an_unreachable_store_says_so_before_printing_nothing(
         self, capsys, monkeypatch
     ):
