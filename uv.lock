@@ -1818,14 +1818,14 @@ wheels = [
 
 [[package]]
 name = "petritype"
-version = "0.3.1"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/64/16/dfa3480e35f63c7ccae998c4df845f7338c24fceefba9cb219d0c95f1af0/petritype-0.3.1.tar.gz", hash = "sha256:f73f5ea6561b1c1e50ac936a58dcdc0fa9d122964dabb6ec0fee588681c6b38b", size = 143324, upload-time = "2026-10-17T11:40:19.145Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/47/cd/5046d8c6a2f40ecf328ec2afc82b03a85f6e8a7c91ccf48267ae26265be9/petritype-0.5.0.tar.gz", hash = "sha256:0ebb55528acff5d7015b0ef30c2bee742c2cab69b156de4ee2591372d796bff0", size = 196117, upload-time = "2026-11-23T20:14:05.032Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9c/94/4cfd41879474e2bf08eb107ef4f6b9aca8c635b45042c25717f9002eb91f/petritype-0.3.1-py3-none-any.whl", hash = "sha256:e85e66fa89f37aa7340d3b1ab13f4467af0ea5e0cc8e2f132975061f2ddaaeb6", size = 142932, upload-time = "2026-10-17T11:40:17.53Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/f1/f3d7c3cbbbc73994351b669640cbd864412182eb2a3be66ea5de98f0ef76/petritype-0.5.0-py3-none-any.whl", hash = "sha256:53e217add57c699eca7992ea6a530d8cf85fb278101f5e316f43d76579bbfb18", size = 190599, upload-time = "2026-11-23T20:14:03.912Z" },
 ]
 
 [[package]]
