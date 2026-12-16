@@ -85,14 +85,14 @@ async def main():
 
 ### Segmentation
 
-Nets are driven by the Petritype `Runner`. `Runner.step(ctx)` fires a single
-transition (returns 0 or 1) for step-through debugging; `Runner.run(ctx)`
-drives to quiescence and returns a summary of what fired. Both mutate
-`ctx.graph` in place.
+Petritype 0.7's `Runner.run(ctx)` drives a net to quiescence. To inspect
+one firing at a time, pass `stop_after_n_firings=1` in sequential mode.
+The runner updates `ctx.net` in place. The returned `summary.counts.landed`
+counts successful firings in that call.
 
 ```python
 import asyncio
-from petritype.runtime import RunContext, Runner
+from petritype import RunContext, Runner
 from epimemer.core.types import RawDocument
 from epimemer.pipelines.segmentation.paragraph_split import paragraph_split_segmentation_net
 
@@ -100,11 +100,10 @@ from epimemer.pipelines.segmentation.paragraph_split import paragraph_split_segm
 async def main():
     doc = RawDocument(content="First paragraph.\n\nSecond paragraph.\n\nThird.")
     graph = paragraph_split_segmentation_net(doc)
-    ctx = RunContext(graph=graph)
+    ctx = RunContext(net=graph)
 
-    # Step through one transition at a time
-    fired = await Runner.step(ctx)
-    print(f"Fired: {fired}")
+    summary = await Runner.run(ctx, stop_after_n_firings=1)
+    print(f"Fired: {summary.counts.landed}")
     segments = graph.place_named("Segments").tokens
     print(f"Segments: {[s.text for s in segments]}")
 
@@ -123,7 +122,7 @@ hand and call `store_decomposition` directly (see *MCP tools* below).
 
 ```python
 import asyncio
-from petritype.runtime import RunContext, Runner
+from petritype import RunContext, Runner
 from epimemer.embeddings.mock import MockEmbeddingProvider
 from epimemer.pipelines.query.hybrid_retrieval import hybrid_retrieval_net
 from epimemer.pipelines.query.types import QueryRequest
@@ -138,15 +137,14 @@ async def main():
 
     request = QueryRequest(query_text="your query", k=5, graph_hops=1, model_id="mock")
     graph = hybrid_retrieval_net(request, emb, storage)
-    ctx = RunContext(graph=graph)
+    ctx = RunContext(net=graph)
 
     # The first firing is plan_retrieval, which forks the request into the two
     # arms; the next two are the arms themselves, in declaration order.
-    await Runner.step(ctx)
+    await Runner.run(ctx, stop_after_n_firings=1)
     print(f"Lexical terms: {graph.place_named('LexicalQuery').tokens[0].terms}")
 
-    await Runner.step(ctx)
-    await Runner.step(ctx)
+    await Runner.run(ctx, stop_after_n_firings=2)
     print(f"Vector results: {graph.place_named('VectorResults').tokens}")
     print(f"Lexical results: {graph.place_named('LexicalResults').tokens}")
 
@@ -308,8 +306,8 @@ and `guide` if the test calls the guide; the `started_deps` fixture in
 
 Any net renders through Petritype's plotting modules, which need
 `petritype[viz]` and the Graphviz `dot` binary on the path, neither of which
-Epimemer installs: `uv pip install 'petritype[viz]'` into the venv for the
-session, and `brew install graphviz` or the platform's equivalent.
+Epimemer installs. Run `uv pip install 'petritype[viz]>=0.7.0,<0.8'` in the
+venv and `brew install graphviz` or the platform's equivalent.
 
 ```python
 from petritype.plotting.rustworkx_graph import RustworkxGraph
@@ -319,21 +317,25 @@ from epimemer.core.types import RawDocument
 from epimemer.pipelines.segmentation.paragraph_split import paragraph_split_segmentation_net
 
 graph = paragraph_split_segmentation_net(RawDocument(content="Hello.\n\nWorld."))
-diagram = SimpleGraphvizVisualization.graph(RustworkxGraph.from_executable_graph(graph))
+diagram = SimpleGraphvizVisualization.graph(RustworkxGraph.from_net(graph))
 ```
 
 The running server publishes the same nets live for a visualiser to draw
-(`VISUALISATION.md`, Part C). A
-transition body must not hold the event loop: it delays every event queued
-behind it, which is why the sentence-transformers provider encodes in a worker
-thread.
+(`VISUALISATION.md`, Part C). Petritype reports each launch before the body
+starts. The visualiser uses that event to light the transition, then reports
+the actual output places and duration when the firing lands. Keep blocking
+work off the event loop so the server can deliver those events promptly.
 
 ## Adding a new pipeline
 
 1. Create `epimemer/pipelines/your_pipeline/` with `__init__.py`
 2. Define intermediate Pydantic token types
 3. Write transition functions (async if needed)
-4. Build the Petri net factory with the `@petri_net` decorator
+4. Decorate the factory with `@petri_net` and return
+   `NetOperations.build(..., expect_acyclic=True)`. Declare each transition's
+   inputs and outputs with `Arcs`. For zero or more results, use
+   `Arcs.output(..., at_most="any")`. Capture live services in the factory's
+   local functions. Petritype reserves transition `kwargs` for JSON constants.
 5. Write tests in `tests/pipelines/test_your_pipeline.py`
 6. If it needs an MCP tool: add the function to `mcp/tools.py`, register it in
    `mcp/server.py`, give it `expected_graph` (see *The active graph holds

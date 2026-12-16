@@ -9,13 +9,10 @@ again, because what it decided may rest on what changed. Ingest decides nothing
 about the points already there, so it proposes again onto the newer record and
 both documents' points are kept.
 
-**The interleaving is forced, not hoped for.** The in-memory store never
-suspends, so two gathered calls would run one after the other and each would
-read the other's write: nothing would race and both tests would pass for the
-wrong reason. The store's `get_timeline` is wrapped to yield to the event loop
-once after it reads, so each call reads and then lets the other run before it
-writes. Both calls therefore hold the same version when they come to write. A
-control test runs the same two calls without the wrapper and sees both land.
+The first two reads meet at a barrier so both calls hold the same version
+when they come to write. A single yield cannot guarantee this when the two
+ingests finish their edge creation on different worker threads. A retry can
+read the newer version immediately.
 
 The calls go through the MCP boundary (`mcp/server.py`), as a client's would:
 the graph gate, the guard turn every call takes over the active graph, and the
@@ -88,23 +85,22 @@ def ctx(storage):
     return SimpleNamespace(lifespan_context=deps, elicit=elicit)
 
 
-def yield_after_reading(monkeypatch, storage) -> list[str]:
-    """Make `get_timeline` give the event loop a turn after each read.
-
-    Returns the ids read, in order, so a test can see that both calls read
-    before either wrote, and that ingest read a second time after a refusal.
-    """
+def synchronize_first_reads(monkeypatch, storage) -> list[int]:
+    """Hold the first two snapshots until both are ready and record every version read."""
     read = storage.get_timeline
-    reads: list[str] = []
+    both_read = asyncio.Barrier(2)
+    versions: list[int] = []
 
-    async def read_then_yield(timeline_id: str):
+    async def read_then_wait(timeline_id: str):
         timeline = await read(timeline_id)
-        reads.append(timeline_id)
-        await asyncio.sleep(0)
+        versions.append(timeline.version)
+        if len(versions) <= 2:
+            async with asyncio.timeout(5):
+                await both_read.wait()
         return timeline
 
-    monkeypatch.setattr(storage, "get_timeline", read_then_yield)
-    return reads
+    monkeypatch.setattr(storage, "get_timeline", read_then_wait)
+    return versions
 
 
 async def _add_timepoint(ctx, start: str) -> str:
@@ -115,7 +111,7 @@ async def _add_timepoint(ctx, start: str) -> str:
 
 class TestTwoAddTimepointCallsAtOnce:
     async def test_one_lands_and_the_other_is_told_to_read_again(self, storage, ctx, monkeypatch):
-        reads = yield_after_reading(monkeypatch, storage)
+        versions = synchronize_first_reads(monkeypatch, storage)
 
         responses = await asyncio.gather(
             _add_timepoint(ctx, "1897-05-01"),
@@ -132,7 +128,7 @@ class TestTwoAddTimepointCallsAtOnce:
         assert "changed after this call read it" in refused[0]
         assert "Read it again with `query_timeline`" in refused[0]
         # Both read the record before either wrote: the race happened.
-        assert reads == ["tl-parish", "tl-parish"]
+        assert versions == [1, 1]
 
         stored = await storage.get_timeline("tl-parish")
         assert stored.version == 2
@@ -183,7 +179,7 @@ class TestTwoIngestsAtOnce:
         token = claimed["result"]["judge_token"]
         siege = await _segmented(ctx, "The siege began in 1897.", token)
         treaty = await _segmented(ctx, "The treaty was signed in 1905.", token)
-        reads = yield_after_reading(monkeypatch, storage)
+        versions = synchronize_first_reads(monkeypatch, storage)
 
         responses = await asyncio.gather(
             _store(ctx, siege, "The siege began in 1897.", token),
@@ -197,7 +193,7 @@ class TestTwoIngestsAtOnce:
         assert [answer["result"]["timepoints_proposed"] for answer in answers] == [1, 1]
         # Both read version 1; the one refused at the write read again and
         # proposed onto version 2.
-        assert reads == ["tl-parish", "tl-parish", "tl-parish"]
+        assert versions == [1, 1, 2]
 
         stored = await storage.get_timeline("tl-parish")
         assert stored.version == 3

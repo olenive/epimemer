@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from petritype.core.executable_graph_components import ListPlaceNode
+from petritype import Place
 from pydantic import ValidationError
 
 from epimemer.core.temporal import (
@@ -696,29 +696,29 @@ class TestPetritypeIntegration:
 
     def test_topic_as_token(self):
         t = Topic(content="test", source_id="s1")
-        place = ListPlaceNode("Topics", Topic, [t])
+        place = Place("Topics", Topic, [t])
         assert len(place.tokens) == 1
         assert place.tokens[0].content == "test"
 
     def test_fact_as_token(self):
         f = Fact(content="a fact", source_id="s1")
-        place = ListPlaceNode("Facts", Fact, [f])
+        place = Place("Facts", Fact, [f])
         assert len(place.tokens) == 1
 
     def test_inference_as_token(self):
         i = Inference(content="an inference", source_id="s1")
-        place = ListPlaceNode("Inferences", Inference, [i])
+        place = Place("Inferences", Inference, [i])
         assert len(place.tokens) == 1
 
     def test_segment_as_token(self):
         s = Segment(source_id="d1", text="text", span_start=0, span_end=4)
-        place = ListPlaceNode("Segments", Segment, [s])
+        place = Place("Segments", Segment, [s])
         assert len(place.tokens) == 1
 
     def test_type_mismatch_rejected(self):
         t = Topic(content="test", source_id="s1")
         with pytest.raises(TypeError):
-            ListPlaceNode("Facts", Fact, [t])
+            Place("Facts", Fact, [t])
 
 
 class TestTimepoint:

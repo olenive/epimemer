@@ -661,7 +661,7 @@ wheels = [
 
 [[package]]
 name = "epimemer"
-version = "0.5.3"
+version = "0.5.4"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -712,7 +712,7 @@ requires-dist = [
     { name = "grpcio", marker = "extra == 'gcs'", specifier = ">=1.83.2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.137.2" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "petritype", specifier = ">=0.3.1,<0.7" },
+    { name = "petritype", specifier = ">=0.7.0,<0.8" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.9" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.2" },
@@ -1882,14 +1882,14 @@ wheels = [
 
 [[package]]
 name = "petritype"
-version = "0.5.0"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/47/cd/5046d8c6a2f40ecf328ec2afc82b03a85f6e8a7c91ccf48267ae26265be9/petritype-0.5.0.tar.gz", hash = "sha256:0ebb55528acff5d7015b0ef30c2bee742c2cab69b156de4ee2591372d796bff0", size = 196117, upload-time = "2026-11-23T20:14:05.032Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/7d/0b16215f2018bcfade8c7e4bd4f5f1a256ccc62f7f91ae53f75d1209184a/petritype-0.7.0.tar.gz", hash = "sha256:d418186d36326377e70085c498d0ae39340f7836084d47baa092d6c0ac2cb180", size = 528640, upload-time = "2026-12-15T15:19:17.626Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/f1/f3d7c3cbbbc73994351b669640cbd864412182eb2a3be66ea5de98f0ef76/petritype-0.5.0-py3-none-any.whl", hash = "sha256:53e217add57c699eca7992ea6a530d8cf85fb278101f5e316f43d76579bbfb18", size = 190599, upload-time = "2026-11-23T20:14:03.912Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/3f/f67f280a33ee3175318a362c95f25be6ae70554f7c35e035a50fc24db591/petritype-0.7.0-py3-none-any.whl", hash = "sha256:90512b9138a8181cbb87e84638961005fefd74c30f0337081d14cb5977a18906", size = 509721, upload-time = "2026-12-15T15:19:16.037Z" },
 ]
 
 [[package]]

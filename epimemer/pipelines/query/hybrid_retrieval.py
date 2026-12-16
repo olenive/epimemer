@@ -23,11 +23,9 @@ concurrent mode, so the two arms' bodies overlap and the join waits for the
 slower one, which saves the shorter arm's time whenever the embedder has
 latency.
 
-`plan_retrieval` exists because a place's token is consumed by whichever
-transition takes it, so two arms cannot both read one place. It also has real
-work to do — resolving which terms the lexical arm searches for, and recording
-whether the caller declared them, which is what decides whether R2's survival
-guarantee applies.
+`plan_retrieval` consumes the request once and gives each arm its own input.
+It resolves which terms the lexical arm searches for and records whether the
+caller declared them, which decides whether R2's survival guarantee applies.
 
 `collapse_lineage` sits between fusion and expansion because that is where the
 top-k cut has to be. A retired claim competes with its own replacement for a
@@ -38,15 +36,7 @@ walking out of a node that was about to be folded away.
 
 import time
 
-from petritype import petri_net
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, Net, NetOperations, Place, Results, Transition, petri_net
 from pydantic import BaseModel, Field
 
 from epimemer.core.temporal import ValidityVerdict
@@ -157,7 +147,7 @@ class ExpandedResults(BaseModel):
 # --- Transition functions ---
 
 
-async def plan_retrieval(request: QueryRequest) -> tuple[QueryRequest, LexicalQuery]:
+async def plan_retrieval(request: QueryRequest) -> Results:
     """Fork the request into the two arms, resolving the lexical terms.
 
     Declared terms are taken as given. Omitted, the arm falls back to the
@@ -166,7 +156,10 @@ async def plan_retrieval(request: QueryRequest) -> tuple[QueryRequest, LexicalQu
     """
     declared = bool(request.terms)
     terms = list(request.terms) if declared else query_terms(request.query_text)
-    return request, LexicalQuery(request=request, terms=terms, declared=declared)
+    return Results(
+        vector_query=request,
+        lexical_query=LexicalQuery(request=request, terms=terms, declared=declared),
+    )
 
 
 async def run_vector_search(
@@ -500,7 +493,7 @@ def hybrid_retrieval_net(
     request: QueryRequest,
     embedding_provider: EmbeddingProvider,
     storage: StorageBackend,
-) -> ExecutableGraph:
+) -> Net:
     """Build a Petri net for hybrid retrieval.
 
     Args:
@@ -509,73 +502,84 @@ def hybrid_retrieval_net(
         storage: Storage backend for both searches and graph traversal.
 
     Returns:
-        An ExecutableGraph ready to execute.
+        A net ready to execute.
     """
-    return ExecutableGraphOperations.construct_graph(
+
+    # Petritype constants are JSON data. Keep live services local to this net.
+    async def vector_arm(request: QueryRequest) -> VectorResults:
+        return await run_vector_search(request, embedding_provider, storage)
+
+    async def lexical_arm(lexical_query: LexicalQuery) -> LexicalResults:
+        return await run_lexical_search(lexical_query, storage)
+
+    async def join_arms(vector_results: VectorResults, lexical_results: LexicalResults) -> Seeds:
+        return await fuse_seeds(vector_results, lexical_results, storage)
+
+    async def collapse(seeds: Seeds) -> Seeds:
+        return await collapse_lineage(seeds, storage)
+
+    async def expand(seeds: Seeds) -> ExpandedResults:
+        return await run_graph_expansion(seeds, storage)
+
+    return NetOperations.build(
         [
-            # Places
-            ListPlaceNode("QueryRequest", QueryRequest, [request]),
-            ListPlaceNode("VectorQuery", QueryRequest),
-            ListPlaceNode("LexicalQuery", LexicalQuery),
-            ListPlaceNode("VectorResults", VectorResults),
-            ListPlaceNode("LexicalResults", LexicalResults),
-            ListPlaceNode("Seeds", Seeds),
-            ListPlaceNode("CollapsedSeeds", Seeds),
-            ListPlaceNode("ExpandedResults", ExpandedResults),
-            ListPlaceNode("QueryResult", QueryResult),
-            # Transition 0: fork the request into the two arms
-            FunctionTransitionNode("plan_retrieval", plan_retrieval),
-            ArgumentEdgeToTransition("QueryRequest", "plan_retrieval", "request"),
-            ReturnedEdgeFromTransition("plan_retrieval", "VectorQuery", return_index=0),
-            ReturnedEdgeFromTransition("plan_retrieval", "LexicalQuery", return_index=1),
-            # Transition 1a: run_vector_search
-            FunctionTransitionNode(
+            Place("QueryRequest", QueryRequest, [request]),
+            Place("VectorQuery", QueryRequest),
+            Place("LexicalQuery", LexicalQuery),
+            Place("VectorResults", VectorResults),
+            Place("LexicalResults", LexicalResults),
+            Place("Seeds", Seeds),
+            Place("CollapsedSeeds", Seeds),
+            Place("ExpandedResults", ExpandedResults),
+            Place("QueryResult", QueryResult),
+            Transition(
+                "plan_retrieval",
+                plan_retrieval,
+                inputs=[Arcs.take("request", "QueryRequest")],
+                outputs=[
+                    Arcs.output("vector_query", "VectorQuery"),
+                    Arcs.output("lexical_query", "LexicalQuery"),
+                ],
+            ),
+            Transition(
                 "run_vector_search",
-                run_vector_search,
-                kwargs={
-                    "embedding_provider": embedding_provider,
-                    "storage": storage,
-                },
+                vector_arm,
+                inputs=[Arcs.take("request", "VectorQuery")],
+                outputs=[Arcs.output("vector_results", "VectorResults")],
             ),
-            ArgumentEdgeToTransition("VectorQuery", "run_vector_search", "request"),
-            ReturnedEdgeFromTransition("run_vector_search", "VectorResults"),
-            # Transition 1b: run_lexical_search
-            FunctionTransitionNode(
+            Transition(
                 "run_lexical_search",
-                run_lexical_search,
-                kwargs={"storage": storage},
+                lexical_arm,
+                inputs=[Arcs.take("lexical_query", "LexicalQuery")],
+                outputs=[Arcs.output("lexical_results", "LexicalResults")],
             ),
-            ArgumentEdgeToTransition("LexicalQuery", "run_lexical_search", "lexical_query"),
-            ReturnedEdgeFromTransition("run_lexical_search", "LexicalResults"),
-            # Transition 2: fuse_seeds — the join. Both arms must have finished.
-            FunctionTransitionNode(
+            Transition(
                 "fuse_seeds",
-                fuse_seeds,
-                kwargs={"storage": storage},
+                join_arms,
+                inputs=[
+                    Arcs.take("vector_results", "VectorResults"),
+                    Arcs.take("lexical_results", "LexicalResults"),
+                ],
+                outputs=[Arcs.output("seeds", "Seeds")],
             ),
-            ArgumentEdgeToTransition("VectorResults", "fuse_seeds", "vector_results"),
-            ArgumentEdgeToTransition("LexicalResults", "fuse_seeds", "lexical_results"),
-            ReturnedEdgeFromTransition("fuse_seeds", "Seeds"),
-            # Transition 3: collapse_lineage — the top-k cut, after the fold.
-            FunctionTransitionNode(
+            Transition(
                 "collapse_lineage",
-                collapse_lineage,
-                kwargs={"storage": storage},
+                collapse,
+                inputs=[Arcs.take("seeds", "Seeds")],
+                outputs=[Arcs.output("collapsed_seeds", "CollapsedSeeds")],
             ),
-            ArgumentEdgeToTransition("Seeds", "collapse_lineage", "seeds"),
-            ReturnedEdgeFromTransition("collapse_lineage", "CollapsedSeeds"),
-            # Transition 4: run_graph_expansion
-            FunctionTransitionNode(
+            Transition(
                 "run_graph_expansion",
-                run_graph_expansion,
-                kwargs={"storage": storage},
+                expand,
+                inputs=[Arcs.take("seeds", "CollapsedSeeds")],
+                outputs=[Arcs.output("expanded_results", "ExpandedResults")],
             ),
-            ArgumentEdgeToTransition("CollapsedSeeds", "run_graph_expansion", "seeds"),
-            ReturnedEdgeFromTransition("run_graph_expansion", "ExpandedResults"),
-            # Transition 5: build_query_result
-            FunctionTransitionNode("build_query_result", build_query_result),
-            ArgumentEdgeToTransition("ExpandedResults", "build_query_result", "expanded_results"),
-            ReturnedEdgeFromTransition("build_query_result", "QueryResult"),
+            Transition(
+                "build_query_result",
+                build_query_result,
+                inputs=[Arcs.take("expanded_results", "ExpandedResults")],
+                outputs=[Arcs.output("query_result", "QueryResult")],
+            ),
         ],
         expect_acyclic=True,
     )

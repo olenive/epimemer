@@ -1,6 +1,6 @@
 [project]
 name = "epimemer"
-version = "0.5.3"
+version = "0.5.4"
 description = "Epistemic memory for AI agents over MCP: a typed graph of claims with provenance, metacontexts, validity in time, and a review loop"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -17,9 +17,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    # Capped below 0.7, which renamed the net classes and the module that
-    # holds them; the cap lifts when the pipelines move to the new names.
-    "petritype>=0.3.1,<0.7",
+    "petritype>=0.7.0,<0.8",
     "numpy>=2.0",
     # Floor is the release that fixed four input-validation advisories, and
     # every MCP tool argument is validated through pydantic.

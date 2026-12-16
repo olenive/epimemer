@@ -4,6 +4,21 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] — 2026-12-16
+
+### Changed
+
+- Epimemer now uses Petritype 0.7.x for segmentation, edge creation, hybrid
+  retrieval and live pipeline events. Each transition has Petritype's default
+  five-minute time limit. A timeout fails the pipeline and identifies the
+  transition in the visualiser. The default MCP timeout remains 30 seconds
+  for the whole tool call.
+- For Python callers, pipeline factories now return a Petritype `Net`.
+  Use `await Runner.run(RunContext(net=net))` and read the number of
+  completed firings from `summary.counts.landed` on the returned summary.
+  `plan_retrieval` returns named outputs in `Results`. For live events,
+  use `execute_with_events`, which manages its own observer.
+
 ## [0.5.3] — 2026-12-16
 
 ### Fixed

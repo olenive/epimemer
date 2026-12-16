@@ -9,14 +9,7 @@ that it stays gone.
 """
 
 import pytest
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, ExecutionMode, Net, NetOperations, Place, Transition
 
 from epimemer.core.types import Fact, Inference, RawDocument, Segment, Topic
 from epimemer.embeddings.mock import MockEmbeddingProvider
@@ -35,7 +28,7 @@ from epimemer.pipelines.segmentation.semantic_similarity import (
 )
 from epimemer.storage.memory import InMemoryStorage
 from epimemer.visualization.event_bus import create_event_bus
-from epimemer.visualization.events import Event
+from epimemer.visualization.events import Event, PipelineCompleted, TransitionCompleted
 
 
 def _increment(x: int) -> int:
@@ -46,65 +39,72 @@ def _boom(x: int) -> int:
     raise RuntimeError("transition body blew up")
 
 
-def _chain_graph(length: int) -> ExecutableGraph:
+def _chain_graph(length: int) -> Net:
     """A linear net of `length` transitions: [P0] → t0 → [P1] → t1 → ... → [Pn].
 
     Longer than any cap the old code used, so a net that stops early stops
     visibly: the final place is empty and the fired count is short.
     """
-    components: list = [ListPlaceNode("P0", int, [0])]
+    components: list = [Place("P0", int, [0])]
     for step in range(length):
         components.extend(
             [
-                ListPlaceNode(f"P{step + 1}", int),
-                FunctionTransitionNode(f"t{step}", _increment),
-                ArgumentEdgeToTransition(f"P{step}", f"t{step}", "x"),
-                ReturnedEdgeFromTransition(f"t{step}", f"P{step + 1}"),
+                Place(f"P{step + 1}", int),
+                Transition(
+                    f"t{step}",
+                    _increment,
+                    inputs=[Arcs.take("x", f"P{step}")],
+                    outputs=[Arcs.output("result", f"P{step + 1}")],
+                ),
             ]
         )
-    return ExecutableGraphOperations.construct_graph(components)
+    return NetOperations.build(components)
 
 
-def _failing_chain_graph() -> ExecutableGraph:
+def _failing_chain_graph() -> Net:
     """[P0]=0 → t0 (increment) → [P1] → t1 (raises) → [P2].
 
     t0 fires cleanly, t1 raises — so a run gets one good firing and then a
     failure, which is the case the event stream must still close on.
     """
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            ListPlaceNode("P0", int, [0]),
-            ListPlaceNode("P1", int),
-            ListPlaceNode("P2", int),
-            FunctionTransitionNode("t0", _increment),
-            ArgumentEdgeToTransition("P0", "t0", "x"),
-            ReturnedEdgeFromTransition("t0", "P1"),
-            FunctionTransitionNode("t1", _boom),
-            ArgumentEdgeToTransition("P1", "t1", "x"),
-            ReturnedEdgeFromTransition("t1", "P2"),
+            Place("P0", int, [0]),
+            Place("P1", int),
+            Place("P2", int),
+            Transition(
+                "t0",
+                _increment,
+                inputs=[Arcs.take("x", "P0")],
+                outputs=[Arcs.output("result", "P1")],
+            ),
+            Transition(
+                "t1", _boom, inputs=[Arcs.take("x", "P1")], outputs=[Arcs.output("result", "P2")]
+            ),
         ]
     )
 
 
-def _parallel_fan_graph(width: int) -> ExecutableGraph:
+def _parallel_fan_graph(width: int) -> Net:
     """`width` independent transitions, all fireable from the start: [Ai]=0 → ti → [Bi].
 
-    In CONCURRENT mode they fire in one batch, so `step_count` jumps by `width`
-    on a single observer notification and `last_fired` names only one of them —
-    the case the observer must cover by diffing `fired_counts`.
+    Concurrent execution can launch the whole fan before any body finishes.
     """
     components: list = []
     for i in range(width):
         components.extend(
             [
-                ListPlaceNode(f"A{i}", int, [0]),
-                ListPlaceNode(f"B{i}", int),
-                FunctionTransitionNode(f"t{i}", _increment),
-                ArgumentEdgeToTransition(f"A{i}", f"t{i}", "x"),
-                ReturnedEdgeFromTransition(f"t{i}", f"B{i}"),
+                Place(f"A{i}", int, [0]),
+                Place(f"B{i}", int),
+                Transition(
+                    f"t{i}",
+                    _increment,
+                    inputs=[Arcs.take("x", f"A{i}")],
+                    outputs=[Arcs.output("result", f"B{i}")],
+                ),
             ]
         )
-    return ExecutableGraphOperations.construct_graph(components)
+    return NetOperations.build(components)
 
 
 CHAIN_LENGTH = 12  # deliberately above the old default cap of 10
@@ -164,26 +164,16 @@ class TestEventsCoverEveryTransition:
         assert completed[0].transitions_fired == CHAIN_LENGTH
 
     async def test_events_cover_every_transition_in_concurrent_mode(self):
-        """A concurrent batch completes several transitions under one notification;
-        the observer must report every one, not just `last_fired`."""
-        from petritype.runtime import ExecutionMode, RunContext, Runner
-
-        from epimemer.visualization.instrumented_executor import pipeline_observer
-
+        """Report each independent transition even when their bodies overlap."""
         bus = create_event_bus()
         events: list[Event] = []
         bus.subscribe(handler=lambda e: events.append(e))
 
-        graph = await Runner.run_to_completion(
-            RunContext(
-                graph=_parallel_fan_graph(FAN_WIDTH),
-                mode=ExecutionMode.CONCURRENT,
-                observers=(pipeline_observer(bus, "fan"),),
-            )
+        _, count = await tools._run_net(
+            _parallel_fan_graph(FAN_WIDTH), "fan", bus, mode=ExecutionMode.CONCURRENT
         )
 
-        # Sanity: the fan really did fire as one batch (step jumps past 1).
-        assert graph.step_count == FAN_WIDTH
+        assert count == FAN_WIDTH
         fired = sorted(e.transition_name for e in events if e.event_type == "transition_fired")
         assert fired == sorted(f"t{i}" for i in range(FAN_WIDTH))
 
@@ -230,16 +220,22 @@ class TestNetsAreAcyclicByConstruction:
     def test_a_cyclic_net_is_rejected_at_construction(self):
         # P0 → t0 → P1 → t1 → P0 is a token-flow cycle: it must not build.
         with pytest.raises(ValueError, match="cycle"):
-            ExecutableGraphOperations.construct_graph(
+            NetOperations.build(
                 [
-                    ListPlaceNode("P0", int, [0]),
-                    ListPlaceNode("P1", int),
-                    FunctionTransitionNode("t0", _increment),
-                    ArgumentEdgeToTransition("P0", "t0", "x"),
-                    ReturnedEdgeFromTransition("t0", "P1"),
-                    FunctionTransitionNode("t1", _increment),
-                    ArgumentEdgeToTransition("P1", "t1", "x"),
-                    ReturnedEdgeFromTransition("t1", "P0"),
+                    Place("P0", int, [0]),
+                    Place("P1", int),
+                    Transition(
+                        "t0",
+                        _increment,
+                        inputs=[Arcs.take("x", "P0")],
+                        outputs=[Arcs.output("result", "P1")],
+                    ),
+                    Transition(
+                        "t1",
+                        _increment,
+                        inputs=[Arcs.take("x", "P1")],
+                        outputs=[Arcs.output("result", "P0")],
+                    ),
                 ],
                 expect_acyclic=True,
             )
@@ -309,6 +305,46 @@ class TestEveryNetReachesQuiescence:
 
         assert fired >= 1
         assert graph.place_named("Edges").tokens
+
+    async def test_empty_outputs_still_complete(self, embedding_provider, decomposed):
+        """A firing can consume its input without depositing any tokens."""
+        blank = RawDocument(content="  \n\n  ")
+        empty = DecomposedSegment(segment=decomposed.segment)
+        for net, output, expected in (
+            (paragraph_split_segmentation_net(blank), "Segments", 1),
+            (semantic_similarity_segmentation_net(blank, embedding_provider), "Segments", 3),
+            (edge_creation_net([empty]), "Edges", 1),
+        ):
+            bus = create_event_bus()
+            completed: list[TransitionCompleted] = []
+            bus.subscribe(TransitionCompleted, handler=completed.append)
+
+            graph, fired = await tools._run_net(net, "empty", bus)
+
+            assert fired == len(completed) == expected
+            assert completed[-1].output_places == []
+            assert not graph.place_named(output).tokens
+
+    async def test_concurrent_retrieval_reports_both_arms_before_fusion(
+        self, storage, embedding_provider
+    ):
+        bus = create_event_bus()
+        events: list[Event] = []
+        bus.subscribe(handler=events.append)
+        request = QueryRequest(query_text="anything", model_id=embedding_provider.model_id)
+
+        result = await tools._run_retrieval(request, embedding_provider, storage, bus)
+
+        assert result.nodes == []
+        completed = [e for e in events if isinstance(e, TransitionCompleted)]
+        assert completed[0].output_places == ["VectorQuery", "LexicalQuery"]
+        assert {e.transition_name for e in completed[1:3]} == {
+            "run_vector_search",
+            "run_lexical_search",
+        }
+        assert completed[3].transition_name == "fuse_seeds"
+        assert isinstance(events[-1], PipelineCompleted)
+        assert events[-1].transitions_fired == len(completed) == 7
 
     async def test_hybrid_retrieval_net(self, storage, embedding_provider):
         request = QueryRequest(

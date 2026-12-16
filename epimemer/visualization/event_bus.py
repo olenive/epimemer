@@ -21,7 +21,9 @@ Usage:
 
 import asyncio
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from epimemer.visualization.events import Event, EventCategory
@@ -108,7 +110,8 @@ class _Subscription:
 class InProcessEventBus:
     """In-process async event bus.
 
-    All subscribers are notified concurrently via asyncio.gather.
+    Subscribers receive events concurrently. A synchronous producer can use
+    ordered_publisher to keep deliveries in order for each subscriber.
     Subscriber errors are logged but do not propagate to publishers
     or other subscribers.
     """
@@ -134,21 +137,54 @@ class InProcessEventBus:
         self._actions_numbered += 1
         return f"{self._actions_numbered:012d}"
 
-    async def publish(self, event: Event) -> None:
-        """Publish an event to all matching subscribers concurrently."""
+    def _matching(self, event: Event) -> Iterator[tuple[int, EventSubscriber]]:
         # Gather candidate subscription IDs from indexes
         candidate_ids: set[int] = set(self._global_ids)
         candidate_ids.update(self._category_index.get(event.category, set()))
         candidate_ids.update(self._type_index.get(type(event), set()))
 
-        tasks = []
         for sub_id in candidate_ids:
             sub = self._subscriptions.get(sub_id)
             if sub is not None and sub.matches(event):
-                tasks.append(self._safe_call(sub.handler, event))
+                yield sub_id, sub.handler
 
+    async def publish(self, event: Event) -> None:
+        """Publish an event to all matching subscribers concurrently."""
+        tasks = [self._safe_call(handler, event) for _, handler in self._matching(event)]
         if tasks:
             await asyncio.gather(*tasks)
+
+    @asynccontextmanager
+    async def ordered_publisher(self) -> AsyncIterator[Callable[[Event], None]]:
+        """Publish from a synchronous callback on the event loop.
+
+        Start each idle subscriber immediately. A subscriber that awaits I/O
+        gets later events in order without holding up the other subscribers.
+        Drain outstanding deliveries on completion or failure. Cancellation
+        also cancels the workers so a blocked subscriber cannot hold up shutdown.
+        """
+        queues: dict[int, deque[Event]] = defaultdict(deque)
+        workers: dict[int, asyncio.Task[None]] = {}
+
+        async def drain(handler: EventSubscriber, queue: deque[Event]) -> None:
+            while queue:
+                await self._safe_call(handler, queue.popleft())
+
+        def publish(event: Event) -> None:
+            for sub_id, handler in self._matching(event):
+                queue = queues[sub_id]
+                queue.append(event)
+                if sub_id not in workers or workers[sub_id].done():
+                    workers[sub_id] = asyncio.create_task(drain(handler, queue), eager_start=True)
+
+        try:
+            yield publish
+        except asyncio.CancelledError:
+            for worker in workers.values():
+                worker.cancel()
+            raise
+        finally:
+            await asyncio.gather(*workers.values(), return_exceptions=True)
 
     def subscribe(
         self,

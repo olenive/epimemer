@@ -11,15 +11,7 @@ Petri net flow:
 
 import re
 
-from petritype import petri_net
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, Net, NetOperations, Place, Transition, petri_net
 from pydantic import BaseModel, Field
 
 from epimemer.core.types import RawDocument, Segment
@@ -218,7 +210,7 @@ def semantic_similarity_segmentation_net(
     document: RawDocument,
     embedding_provider: EmbeddingProvider,
     threshold_factor: float = 1.0,
-) -> ExecutableGraph:
+) -> Net:
     """Build a Petri net for semantic similarity segmentation.
 
     Args:
@@ -227,37 +219,37 @@ def semantic_similarity_segmentation_net(
         threshold_factor: Controls boundary sensitivity. Higher = fewer boundaries.
 
     Returns:
-        An ExecutableGraph ready to execute.
+        A net ready to execute.
     """
-    return ExecutableGraphOperations.construct_graph(
+
+    async def similarities(sentence_list: SentenceList) -> SimilarityScores:
+        return await compute_similarities(sentence_list, embedding_provider)
+
+    return NetOperations.build(
         [
-            # Places
-            ListPlaceNode("RawDocument", RawDocument, [document]),
-            ListPlaceNode("SentenceList", SentenceList),
-            ListPlaceNode("SimilarityScores", SimilarityScores),
-            ListPlaceNode("Segments", Segment),
-            # Transition 1: split_sentences
-            FunctionTransitionNode("split_sentences", split_sentences),
-            ArgumentEdgeToTransition("RawDocument", "split_sentences", "doc"),
-            ReturnedEdgeFromTransition("split_sentences", "SentenceList"),
-            # Transition 2: compute_similarities
-            FunctionTransitionNode(
-                "compute_similarities",
-                compute_similarities,
-                kwargs={"embedding_provider": embedding_provider},
+            Place("RawDocument", RawDocument, [document]),
+            Place("SentenceList", SentenceList),
+            Place("SimilarityScores", SimilarityScores),
+            Place("Segments", Segment),
+            Transition(
+                "split_sentences",
+                split_sentences,
+                inputs=[Arcs.take("doc", "RawDocument")],
+                outputs=[Arcs.output("sentence_list", "SentenceList")],
             ),
-            ArgumentEdgeToTransition("SentenceList", "compute_similarities", "sentence_list"),
-            ReturnedEdgeFromTransition("compute_similarities", "SimilarityScores"),
-            # Transition 3: detect_boundaries_and_form_segments
-            FunctionTransitionNode(
+            Transition(
+                "compute_similarities",
+                similarities,
+                inputs=[Arcs.take("sentence_list", "SentenceList")],
+                outputs=[Arcs.output("similarity_scores", "SimilarityScores")],
+            ),
+            Transition(
                 "detect_boundaries_and_form_segments",
                 detect_boundaries_and_form_segments,
                 kwargs={"threshold_factor": threshold_factor},
+                inputs=[Arcs.take("similarity_scores", "SimilarityScores")],
+                outputs=[Arcs.output("segments", "Segments", at_most="any")],
             ),
-            ArgumentEdgeToTransition(
-                "SimilarityScores", "detect_boundaries_and_form_segments", "similarity_scores"
-            ),
-            ReturnedEdgeFromTransition("detect_boundaries_and_form_segments", "Segments"),
         ],
         expect_acyclic=True,
     )

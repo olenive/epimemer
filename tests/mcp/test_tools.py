@@ -9,14 +9,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, Net, NetOperations, Place, Transition
 from pydantic import ValidationError
 
 from epimemer.core.temporal import IntervalBasis, UnknownInstant, ValidityInterval
@@ -4307,13 +4300,10 @@ class TestGraphNameValidationTools:
 
 
 class TestRunNetStdout:
-    """`_run_net` used to swap `sys.stdout` for `sys.stderr` around execution to
-    keep engine debug prints off MCP's stdio transport.
+    """Keep MCP's stdio transport clean across overlapping runs.
 
-    Two problems: the swap is process-global across `await` points, so with
-    overlapping tool calls one call saves another's redirected stdout as its
-    "original" and the swap never unwinds; and the engine's prints are gated
-    behind `verbose`, which defaults off, so there is nothing to suppress.
+    Swapping process-wide stdout across an await lets one call restore the
+    other call's redirected stream, leaving the transport broken.
     """
 
     async def test_run_net_does_not_touch_stdout(self, capsys):
@@ -4324,14 +4314,17 @@ class TestRunNetStdout:
             await asyncio.sleep(0)
             return x * 2
 
-        def _build() -> ExecutableGraph:
-            return ExecutableGraphOperations.construct_graph(
+        def _build() -> Net:
+            return NetOperations.build(
                 [
-                    ListPlaceNode("Input", int, [5]),
-                    ListPlaceNode("Output", int),
-                    FunctionTransitionNode("double", _slow_double),
-                    ArgumentEdgeToTransition("Input", "double", "x"),
-                    ReturnedEdgeFromTransition("double", "Output"),
+                    Place("Input", int, [5]),
+                    Place("Output", int),
+                    Transition(
+                        "double",
+                        _slow_double,
+                        inputs=[Arcs.take("x", "Input")],
+                        outputs=[Arcs.output("result", "Output")],
+                    ),
                 ]
             )
 

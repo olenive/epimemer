@@ -16,8 +16,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from petritype.core.executable_graph_components import ExecutableGraph
-from petritype.runtime import ExecutionMode, RunContext, Runner
+from petritype import ExecutionMode, Net, RunContext, Runner
 from pydantic import BaseModel, Field, ValidationError
 
 from epimemer.core.advisories import (
@@ -332,12 +331,12 @@ from epimemer.visualization.phase_events import phase_pipeline
 
 
 async def _run_net(
-    graph: ExecutableGraph,
+    graph: Net,
     pipeline_name: str,
     event_bus: InProcessEventBus | None,
     *,
     mode: ExecutionMode = ExecutionMode.SEQUENTIAL,
-) -> tuple[ExecutableGraph, int]:
+) -> tuple[Net, int]:
     """Execute a Petri net to quiescence, optionally emitting visualization events.
 
     Runs until nothing is fireable. There is deliberately no transition budget:
@@ -351,17 +350,14 @@ async def _run_net(
     of transitions that are fireable together, which only a net with
     independent branches can use.
 
-    Nothing here may write to stdout: MCP's stdio transport is stdout, so a
-    stray print corrupts the protocol. The engine's own progress prints are
-    gated behind `verbose`, which the runner leaves off, so no suppression is
-    needed — and suppressing it by swapping `sys.stdout` would be worse than the
-    problem, since that is process-global state mutated across `await` points.
+    MCP uses stdout for its stdio transport. Leave it untouched across awaits
+    so concurrent calls cannot interfere with one another.
     """
     if event_bus is not None:
         return await execute_with_events(graph, event_bus, pipeline_name, mode=mode)
 
-    summary = await Runner.run(RunContext(graph=graph, mode=mode))
-    return graph, summary.n_fired
+    summary = await Runner.run(RunContext(net=graph, mode=mode))
+    return graph, summary.counts.landed
 
 
 # --- Declaring what a response carries ---

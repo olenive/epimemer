@@ -7,7 +7,7 @@ Covers:
 - Segment validity checks (non-overlapping, full coverage, valid spans)
 """
 
-from petritype.core.executable_graph_components import ExecutableGraphOperations
+from petritype import RunContext, Runner
 
 from epimemer.core.types import RawDocument, Segment
 from epimemer.embeddings.mock import MockEmbeddingProvider
@@ -190,11 +190,9 @@ class TestSemanticSimilarityStrategy:
         )
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 2, (
             f"Expected 2 segments but got {len(segments)}: {[s.text for s in segments]}"
         )
@@ -224,11 +222,9 @@ class TestSemanticSimilarityStrategy:
         )
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 1, f"Expected 1 segment but got {len(segments)}"
         _segments_are_valid(segments, text, doc.id)
 
@@ -239,11 +235,9 @@ class TestSemanticSimilarityStrategy:
         provider = MockEmbeddingProvider(dimension=8)
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) > 0
         for seg in segments:
             assert isinstance(seg, Segment)
@@ -269,11 +263,9 @@ class TestSemanticSimilarityStrategy:
         )
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         _segments_are_valid(segments, text, doc.id)
 
     async def test_single_sentence_document(self):
@@ -283,11 +275,9 @@ class TestSemanticSimilarityStrategy:
         provider = MockEmbeddingProvider(dimension=4)
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 1
         assert segments[0].text == "Just one sentence."
 
@@ -309,9 +299,10 @@ class TestSemanticPetriNetFlow:
         assert len(graph.place_named("SimilarityScores").tokens) == 0
         assert len(graph.place_named("Segments").tokens) == 0
 
+        ctx = RunContext(net=graph)
         # Fire transition 1: split_sentences
-        graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
-        assert fired == 1
+        summary = await Runner.run(ctx, stop_after_n_firings=1)
+        assert summary.counts.landed == 1
         assert len(graph.place_named("RawDocument").tokens) == 0
         assert len(graph.place_named("SentenceList").tokens) == 1
         sentence_list = graph.place_named("SentenceList").tokens[0]
@@ -319,8 +310,8 @@ class TestSemanticPetriNetFlow:
         assert len(sentence_list.sentences) == 2
 
         # Fire transition 2: compute_similarities
-        graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
-        assert fired == 1
+        summary = await Runner.run(ctx, stop_after_n_firings=1)
+        assert summary.counts.landed == 1
         assert len(graph.place_named("SentenceList").tokens) == 0
         assert len(graph.place_named("SimilarityScores").tokens) == 1
         sim_scores = graph.place_named("SimilarityScores").tokens[0]
@@ -328,14 +319,14 @@ class TestSemanticPetriNetFlow:
         assert len(sim_scores.scores) == 1  # 2 sentences -> 1 similarity score
 
         # Fire transition 3: detect_boundaries_and_form_segments
-        graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
-        assert fired == 1
+        summary = await Runner.run(ctx, stop_after_n_firings=1)
+        assert summary.counts.landed == 1
         assert len(graph.place_named("SimilarityScores").tokens) == 0
         assert len(graph.place_named("Segments").tokens) >= 1
 
         # No more transitions should fire
-        graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
-        assert fired == 0
+        summary = await Runner.run(ctx, stop_after_n_firings=1)
+        assert summary.counts.landed == 0
 
     async def test_three_transitions_fire(self):
         """The net should fire exactly 3 transitions for a single document."""
@@ -344,11 +335,9 @@ class TestSemanticPetriNetFlow:
         provider = MockEmbeddingProvider(dimension=8)
 
         graph = semantic_similarity_segmentation_net(doc, provider)
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        summary = await Runner.run(RunContext(net=graph))
 
-        assert fired == 3
+        assert summary.counts.landed == 3
 
 
 # ========================================================================
@@ -363,11 +352,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 3
         assert segments[0].text == "First paragraph here."
         assert segments[1].text == "Second paragraph here."
@@ -379,11 +366,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         for seg in segments:
             assert isinstance(seg, Segment)
 
@@ -393,11 +378,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         _segments_are_valid(segments, text, doc.id)
 
     async def test_single_paragraph(self):
@@ -406,11 +389,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 1
         assert segments[0].text == text
 
@@ -420,11 +401,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         assert len(segments) == 2
         assert segments[0].text == "First."
         assert segments[1].text == "Second."
@@ -435,11 +414,9 @@ class TestParagraphSplitStrategy:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        segments = updated_graph.place_named("Segments").tokens
+        segments = graph.place_named("Segments").tokens
         for seg in segments:
             assert text[seg.span_start : seg.span_end] == seg.text
 
@@ -451,11 +428,9 @@ class TestParagraphPetriNetFlow:
         doc = RawDocument(content=text)
 
         graph = paragraph_split_segmentation_net(doc)
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        summary = await Runner.run(RunContext(net=graph))
 
-        assert fired == 1
+        assert summary.counts.landed == 1
 
     async def test_tokens_flow_correctly(self):
         """RawDocument is consumed and Segments are produced."""
@@ -469,9 +444,7 @@ class TestParagraphPetriNetFlow:
         assert len(graph.place_named("Segments").tokens) == 0
 
         # After execution
-        updated_graph, fired = await ExecutableGraphOperations.execute_graph(
-            graph, stop_after_n_firings=10
-        )
+        await Runner.run(RunContext(net=graph))
 
-        assert len(updated_graph.place_named("RawDocument").tokens) == 0
-        assert len(updated_graph.place_named("Segments").tokens) == 2
+        assert len(graph.place_named("RawDocument").tokens) == 0
+        assert len(graph.place_named("Segments").tokens) == 2

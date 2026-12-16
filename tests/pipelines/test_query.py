@@ -17,7 +17,7 @@ Covers:
 from datetime import UTC, datetime
 
 import pytest
-from petritype.core.executable_graph_components import ExecutableGraphOperations
+from petritype import RunContext, Runner
 
 from epimemer.core.types import (
     EdgeType,
@@ -325,9 +325,9 @@ async def test_hybrid_retrieval_end_to_end(populated_graph):
     graph = hybrid_retrieval_net(request, emb_provider, storage)
 
     # Fork, two retrieval arms, fusion, lineage collapse, expansion, assembly.
-    graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=7)
+    summary = await Runner.run(RunContext(net=graph))
 
-    assert fired == 7
+    assert summary.counts.landed == 7
 
     # Get the final result
     result_place = graph.place_named("QueryResult")
@@ -348,7 +348,7 @@ async def test_hybrid_retrieval_metadata_counts(populated_graph):
         graph_hops=1,
     )
     graph = hybrid_retrieval_net(request, emb_provider, storage)
-    graph, fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=7)
+    await Runner.run(RunContext(net=graph))
 
     result = graph.place_named("QueryResult").tokens[0]
     metadata = result.metadata
@@ -384,36 +384,37 @@ async def test_hybrid_retrieval_tokens_flow_correctly(populated_graph):
     for place in ("VectorQuery", "LexicalQuery", "Seeds", "QueryResult"):
         assert len(graph.place_named(place).tokens) == 0
 
+    ctx = RunContext(net=graph)
     # The fork feeds both arms from one request.
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
+    await Runner.run(ctx, stop_after_n_firings=1)
     assert len(graph.place_named("QueryRequest").tokens) == 0
     assert len(graph.place_named("VectorQuery").tokens) == 1
     assert len(graph.place_named("LexicalQuery").tokens) == 1
 
     # Both arms run. Either may go first — the fusion is what waits, and it
     # cannot fire until both its input places hold a token.
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=2)
+    await Runner.run(ctx, stop_after_n_firings=2)
     assert len(graph.place_named("VectorResults").tokens) == 1
     assert len(graph.place_named("LexicalResults").tokens) == 1
     assert len(graph.place_named("Seeds").tokens) == 0
 
     # Fusion consumes both and produces one seed set.
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
+    await Runner.run(ctx, stop_after_n_firings=1)
     assert len(graph.place_named("VectorResults").tokens) == 0
     assert len(graph.place_named("LexicalResults").tokens) == 0
     assert len(graph.place_named("Seeds").tokens) == 1
 
     # The lineage collapse takes the fused set and cuts it back to k.
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
+    await Runner.run(ctx, stop_after_n_firings=1)
     assert len(graph.place_named("Seeds").tokens) == 0
     assert len(graph.place_named("CollapsedSeeds").tokens) == 1
 
     # Expansion, then assembly.
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
+    await Runner.run(ctx, stop_after_n_firings=1)
     assert len(graph.place_named("CollapsedSeeds").tokens) == 0
     assert len(graph.place_named("ExpandedResults").tokens) == 1
 
-    graph, _ = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=1)
+    await Runner.run(ctx, stop_after_n_firings=1)
     assert len(graph.place_named("ExpandedResults").tokens) == 0
     assert len(graph.place_named("QueryResult").tokens) == 1
 

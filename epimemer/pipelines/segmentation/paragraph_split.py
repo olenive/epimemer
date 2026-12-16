@@ -7,15 +7,7 @@ Petri net flow:
     [RawDocument] -> split_paragraphs -> [Segment]
 """
 
-from petritype import petri_net
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, Net, NetOperations, Place, Transition, petri_net
 
 from epimemer.core.types import RawDocument, Segment
 
@@ -74,24 +66,25 @@ async def split_paragraphs(doc: RawDocument) -> list[Segment]:
 )
 def paragraph_split_segmentation_net(
     document: RawDocument,
-) -> ExecutableGraph:
+) -> Net:
     """Build a Petri net for paragraph-based segmentation.
 
     Args:
         document: The document to segment.
 
     Returns:
-        An ExecutableGraph ready to execute.
+        A net ready to execute.
     """
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            # Places
-            ListPlaceNode("RawDocument", RawDocument, [document]),
-            ListPlaceNode("Segments", Segment),
-            # Single transition: split on double newlines
-            FunctionTransitionNode("split_paragraphs", split_paragraphs),
-            ArgumentEdgeToTransition("RawDocument", "split_paragraphs", "doc"),
-            ReturnedEdgeFromTransition("split_paragraphs", "Segments"),
+            Place("RawDocument", RawDocument, [document]),
+            Place("Segments", Segment),
+            Transition(
+                "split_paragraphs",
+                split_paragraphs,
+                inputs=[Arcs.take("doc", "RawDocument")],
+                outputs=[Arcs.output("segments", "Segments", at_most="any")],
+            ),
         ],
         expect_acyclic=True,
     )

@@ -14,7 +14,7 @@ Covers:
 from datetime import UTC, datetime
 
 import pytest
-from petritype.core.executable_graph_components import ExecutableGraphOperations
+from petritype import RunContext, Runner
 
 from epimemer.core.temporal import (
     IntervalBasis,
@@ -224,11 +224,8 @@ class TestEdgeCreationPetriNet:
     @pytest.mark.asyncio
     async def test_petri_net_produces_edges(self, decomposed: DecomposedSegment) -> None:
         graph = edge_creation_net([decomposed])
-        graph, transitions_fired = await ExecutableGraphOperations.execute_graph(
-            graph,
-            stop_after_n_firings=10,
-        )
-        assert transitions_fired == 1
+        summary = await Runner.run(RunContext(net=graph))
+        assert summary.counts.landed == 1
 
         edges_place = graph.place_named("Edges")
         assert edges_place is not None
@@ -237,10 +234,7 @@ class TestEdgeCreationPetriNet:
     @pytest.mark.asyncio
     async def test_petri_net_input_consumed(self, decomposed: DecomposedSegment) -> None:
         graph = edge_creation_net([decomposed])
-        graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph,
-            stop_after_n_firings=10,
-        )
+        await Runner.run(RunContext(net=graph))
 
         input_place = graph.place_named("DecomposedSegments")
         assert input_place is not None
@@ -249,10 +243,7 @@ class TestEdgeCreationPetriNet:
     @pytest.mark.asyncio
     async def test_petri_net_edge_types_correct(self, decomposed: DecomposedSegment) -> None:
         graph = edge_creation_net([decomposed])
-        graph, _ = await ExecutableGraphOperations.execute_graph(
-            graph,
-            stop_after_n_firings=10,
-        )
+        await Runner.run(RunContext(net=graph))
 
         edges_place = graph.place_named("Edges")
         edges = edges_place.tokens
@@ -284,11 +275,8 @@ class TestEdgeCreationPetriNet:
         )
 
         graph = edge_creation_net([decomposed, second])
-        graph, transitions_fired = await ExecutableGraphOperations.execute_graph(
-            graph,
-            stop_after_n_firings=10,
-        )
-        assert transitions_fired == 2
+        summary = await Runner.run(RunContext(net=graph))
+        assert summary.counts.landed == 2
         assert len(graph.place_named("DecomposedSegments").tokens) == 0
 
         def triples(edges: list[NodeEdge]) -> list[tuple[str, str, EdgeType]]:

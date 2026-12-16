@@ -17,15 +17,7 @@ Petri net flow:
 
 from collections.abc import Sequence
 
-from petritype import petri_net
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
+from petritype import Arcs, Net, NetOperations, Place, Transition, petri_net
 from pydantic import BaseModel, Field
 
 from epimemer.core.types import (
@@ -129,7 +121,7 @@ def create_edges(decomposed: DecomposedSegment) -> list[NodeEdge]:
 )
 def edge_creation_net(
     decomposed: Sequence[DecomposedSegment],
-) -> ExecutableGraph:
+) -> Net:
     """Build a Petri net for edge creation over one or more segments.
 
     Every segment is a seed token in `DecomposedSegments`. The single
@@ -141,17 +133,18 @@ def edge_creation_net(
         decomposed: Segments, each bundled with its extracted nodes.
 
     Returns:
-        An ExecutableGraph ready to execute.
+        A net ready to execute.
     """
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            # Places
-            ListPlaceNode("DecomposedSegments", DecomposedSegment, list(decomposed)),
-            ListPlaceNode("Edges", NodeEdge),
-            # Transition
-            FunctionTransitionNode("create_edges", create_edges),
-            ArgumentEdgeToTransition("DecomposedSegments", "create_edges", "decomposed"),
-            ReturnedEdgeFromTransition("create_edges", "Edges"),
+            Place("DecomposedSegments", DecomposedSegment, list(decomposed)),
+            Place("Edges", NodeEdge),
+            Transition(
+                "create_edges",
+                create_edges,
+                inputs=[Arcs.take("decomposed", "DecomposedSegments")],
+                outputs=[Arcs.output("edges", "Edges", at_most="any")],
+            ),
         ],
         expect_acyclic=True,
     )

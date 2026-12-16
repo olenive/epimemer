@@ -1,23 +1,9 @@
-"""Tests for the instrumented pipeline executor.
-
-The stream is read from the runner's notifications and the engine's own event
-log, so these pin what that buys: a `TransitionFired` published at launch,
-durations measured around the body, input places the net declares and output
-places taken from the tokens a firing produced.
-"""
+"""Tests for pipeline events from Petritype's per-firing notifications."""
 
 import asyncio
 
 import pytest
-from petritype.core.executable_graph_components import (
-    ArgumentEdgeToTransition,
-    ExecutableGraph,
-    ExecutableGraphOperations,
-    FunctionTransitionNode,
-    ListPlaceNode,
-    ReturnedEdgeFromTransition,
-)
-from petritype.runtime import ExecutionMode
+from petritype import Arcs, ExecutionMode, FiringCounts, Net, NetOperations, Place, Transition
 
 from epimemer.visualization.event_bus import create_event_bus
 from epimemer.visualization.events import (
@@ -29,25 +15,26 @@ from epimemer.visualization.events import (
     TransitionCompleted,
     TransitionFired,
 )
-from epimemer.visualization.instrumented_executor import (
-    execute_with_events,
-    pipeline_observer,
-)
+from epimemer.visualization.instrumented_executor import execute_with_events
 
 
 def _double(x: int) -> int:
     return x * 2
 
 
-def _build_simple_graph() -> ExecutableGraph:
+def _transition(name, body, source, target) -> Transition:
+    return Transition(
+        name, body, inputs=[Arcs.take("x", source)], outputs=[Arcs.output("result", target)]
+    )
+
+
+def _build_simple_graph() -> Net:
     """A trivial Petri net: [Input] → double → [Output]."""
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            ListPlaceNode("Input", int, [5]),
-            ListPlaceNode("Output", int),
-            FunctionTransitionNode("double", _double),
-            ArgumentEdgeToTransition("Input", "double", "x"),
-            ReturnedEdgeFromTransition("double", "Output"),
+            Place("Input", int, [5]),
+            Place("Output", int),
+            _transition("double", _double, "Input", "Output"),
         ]
     )
 
@@ -97,9 +84,10 @@ async def test_pipeline_started_includes_topology():
     assert "double" in started.transition_names
 
     # Check edges
-    edge_pairs = [(e.source, e.target) for e in started.edges]
-    assert ("Input", "double") in edge_pairs
-    assert ("double", "Output") in edge_pairs
+    assert [(e.source, e.target, e.label) for e in started.edges] == [
+        ("Input", "double", "x"),
+        ("double", "Output", None),
+    ]
 
 
 @pytest.mark.asyncio
@@ -178,17 +166,13 @@ def _durations(events: list[Event]) -> dict[str, float]:
 @pytest.mark.asyncio
 async def test_duration_is_the_body_wall_time():
     """[A] → double → [B] → sleep → [C]: only the second body takes time."""
-    graph = ExecutableGraphOperations.construct_graph(
+    graph = NetOperations.build(
         [
-            ListPlaceNode("A", int, [1]),
-            ListPlaceNode("B", int),
-            ListPlaceNode("C", int),
-            FunctionTransitionNode("double", _double),
-            FunctionTransitionNode("sleep", _sleep_30ms),
-            ArgumentEdgeToTransition("A", "double", "x"),
-            ReturnedEdgeFromTransition("double", "B"),
-            ArgumentEdgeToTransition("B", "sleep", "x"),
-            ReturnedEdgeFromTransition("sleep", "C"),
+            Place("A", int, [1]),
+            Place("B", int),
+            Place("C", int),
+            _transition("double", _double, "A", "B"),
+            _transition("sleep", _sleep_30ms, "B", "C"),
         ]
     )
     bus = create_event_bus()
@@ -206,17 +190,13 @@ async def test_overlapping_bodies_each_report_their_own_duration():
     """Two branches run side by side in concurrent mode. The slow one's body
     spans the fast one's completion, so the time between two notifications
     would cut it short; the engine's measurement does not."""
-    graph = ExecutableGraphOperations.construct_graph(
+    graph = NetOperations.build(
         [
-            ListPlaceNode("In", int, [1, 2]),
-            ListPlaceNode("FastOut", int),
-            ListPlaceNode("SlowOut", int),
-            FunctionTransitionNode("fast", _sleep_10ms),
-            FunctionTransitionNode("slow", _sleep_60ms),
-            ArgumentEdgeToTransition("In", "fast", "x"),
-            ReturnedEdgeFromTransition("fast", "FastOut"),
-            ArgumentEdgeToTransition("In", "slow", "x"),
-            ReturnedEdgeFromTransition("slow", "SlowOut"),
+            Place("In", int, [1, 2]),
+            Place("FastOut", int),
+            Place("SlowOut", int),
+            _transition("fast", _sleep_10ms, "In", "FastOut"),
+            _transition("slow", _sleep_60ms, "In", "SlowOut"),
         ]
     )
     bus = create_event_bus()
@@ -230,20 +210,24 @@ async def test_overlapping_bodies_each_report_their_own_duration():
     assert durations["fast"] < 55
 
 
-def _route_graph() -> ExecutableGraph:
+def _route_graph() -> Net:
     """`route` reads two places and is wired to two outputs, of which an int
     result can land only in the int-typed one."""
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            ListPlaceNode("Zeta", int, [1]),
-            ListPlaceNode("Alpha", int, [2]),
-            ListPlaceNode("Ints", int),
-            ListPlaceNode("Words", str),
-            FunctionTransitionNode("route", _route),
-            ArgumentEdgeToTransition("Zeta", "route", "a"),
-            ArgumentEdgeToTransition("Alpha", "route", "b"),
-            ReturnedEdgeFromTransition("route", "Ints"),
-            ReturnedEdgeFromTransition("route", "Words"),
+            Place("Zeta", int, [1]),
+            Place("Alpha", int, [2]),
+            Place("Ints", int),
+            Place("Words", str),
+            Transition(
+                "route",
+                _route,
+                inputs=[Arcs.take("a", "Zeta"), Arcs.take("b", "Alpha")],
+                outputs=[
+                    Arcs.output("number", "Ints", at_most=1),
+                    Arcs.output("word", "Words", at_most=1),
+                ],
+            ),
         ]
     )
 
@@ -266,17 +250,13 @@ async def test_inputs_are_declared_and_outputs_are_where_tokens_landed():
 @pytest.mark.asyncio
 async def test_failure_names_the_raising_transition():
     """[A] → double → [B] → explode → [C]: one good firing, then a raising one."""
-    graph = ExecutableGraphOperations.construct_graph(
+    graph = NetOperations.build(
         [
-            ListPlaceNode("A", int, [1]),
-            ListPlaceNode("B", int),
-            ListPlaceNode("C", int),
-            FunctionTransitionNode("double", _double),
-            FunctionTransitionNode("explode", _raise),
-            ArgumentEdgeToTransition("A", "double", "x"),
-            ReturnedEdgeFromTransition("double", "B"),
-            ArgumentEdgeToTransition("B", "explode", "x"),
-            ReturnedEdgeFromTransition("explode", "C"),
+            Place("A", int, [1]),
+            Place("B", int),
+            Place("C", int),
+            _transition("double", _double, "A", "B"),
+            _transition("explode", _raise, "B", "C"),
         ]
     )
     bus = create_event_bus()
@@ -301,29 +281,24 @@ async def test_failure_names_the_raising_transition():
 
 @pytest.mark.asyncio
 async def test_concurrent_failure_reports_what_completed_beside_it():
-    """A concurrent batch can complete good firings and a failing one together,
-    with no notification in between. Whatever completed is still reported, so
-    the stream agrees with the count `PipelineFailed` carries."""
+    """The stream includes every landing, even when another transition fails
+    in the same round. The count on `PipelineFailed` agrees with the stream."""
     width = 6
-    components: list = [ListPlaceNode("In", int, list(range(width + 1)))]
+    components: list = [Place("In", int, list(range(width + 1)))]
     for i in range(width):
         components.extend(
             [
-                ListPlaceNode(f"Out{i}", int),
-                FunctionTransitionNode(f"ok{i}", _double),
-                ArgumentEdgeToTransition("In", f"ok{i}", "x"),
-                ReturnedEdgeFromTransition(f"ok{i}", f"Out{i}"),
+                Place(f"Out{i}", int),
+                _transition(f"ok{i}", _double, "In", f"Out{i}"),
             ]
         )
     components.extend(
         [
-            ListPlaceNode("Never", int),
-            FunctionTransitionNode("explode", _raise),
-            ArgumentEdgeToTransition("In", "explode", "x"),
-            ReturnedEdgeFromTransition("explode", "Never"),
+            Place("Never", int),
+            _transition("explode", _raise, "In", "Never"),
         ]
     )
-    graph = ExecutableGraphOperations.construct_graph(components)
+    graph = NetOperations.build(components)
     bus = create_event_bus()
     events = _recorder(bus)
 
@@ -335,9 +310,8 @@ async def test_concurrent_failure_reports_what_completed_beside_it():
     assert failed.transition_name == "explode"
     completed = [e for e in events if isinstance(e, TransitionCompleted)]
     assert len(completed) == failed.transitions_fired
-    assert sum(graph.fired_counts.values()) == failed.transitions_fired
-    # The failure path drains what completed beside the failure without
-    # announcing those firings a second time.
+    assert FiringCounts.of_net(graph).landed == failed.transitions_fired
+    # A failure must not cause a second launch announcement.
     fired = [e.transition_name for e in events if isinstance(e, TransitionFired)]
     assert len(fired) == len(set(fired))
 
@@ -345,15 +319,13 @@ async def test_concurrent_failure_reports_what_completed_beside_it():
 # --- When the stream says a transition is working ---
 
 
-def _single_transition_graph(body, tokens: list[int]) -> ExecutableGraph:
+def _single_transition_graph(body, tokens: list[int]) -> Net:
     """[In] → work → [Out], with `body` as the transition."""
-    return ExecutableGraphOperations.construct_graph(
+    return NetOperations.build(
         [
-            ListPlaceNode("In", int, tokens),
-            ListPlaceNode("Out", int),
-            FunctionTransitionNode("work", body),
-            ArgumentEdgeToTransition("In", "work", "x"),
-            ReturnedEdgeFromTransition("work", "Out"),
+            Place("In", int, tokens),
+            Place("Out", int),
+            _transition("work", body, "In", "Out"),
         ]
     )
 
@@ -382,10 +354,7 @@ async def test_fired_is_published_before_the_body_runs_in_sequential_mode():
 
 @pytest.mark.asyncio
 async def test_fired_is_published_while_the_body_runs_in_concurrent_mode():
-    """The concurrent runner starts the body's task before it notifies, so the
-    body runs up to its first await before subscribers hear of the launch. An
-    I/O-bound body does its work past that await, and the `TransitionFired` is
-    there before the work is."""
+    """Subscribers see an I/O-bound transition at work in concurrent mode."""
     bus = create_event_bus()
     events: list = _recorder(bus)
 
@@ -424,22 +393,106 @@ async def test_a_transition_firing_once_per_token_alternates_fired_and_completed
 
 
 @pytest.mark.asyncio
-async def test_a_firing_heard_of_only_at_completion_is_still_announced():
-    """A firing inside an inner net, or from a `Fire` command, reaches the
-    observer only after it completed. It still gets its `TransitionFired`,
-    with the places its consumed tokens came from, directly before its
-    completion."""
+async def test_a_firing_already_in_flight_is_announced_before_landing():
     bus = create_event_bus()
     events = _recorder(bus)
     graph = _route_graph()
-    graph.record_events = True
+    await NetOperations.fire(graph, "route")
 
-    # Fired by the engine directly, so no observer hears of the launch.
-    graph, _fired = await ExecutableGraphOperations.execute_graph(graph, stop_after_n_firings=None)
-    await pipeline_observer(bus, "late")(graph)
+    _, count = await execute_with_events(graph, bus, "late")
 
-    fired, completed, _tokens = events
+    assert count == 1
+    fired, completed = [e for e in events if isinstance(e, (TransitionFired, TransitionCompleted))]
     assert isinstance(fired, TransitionFired)
     assert fired.input_places == ["Zeta", "Alpha"]
     assert isinstance(completed, TransitionCompleted)
     assert completed.output_places == ["Ints"]
+
+
+@pytest.mark.asyncio
+async def test_slow_subscriber_receives_each_marking_in_order_before_pipeline_ends():
+    bus = create_event_bus()
+    events = _recorder(bus)
+    delayed = []
+
+    async def slow(event):
+        if isinstance(event, TransitionFired):
+            await asyncio.sleep(0.01)
+        delayed.append(event)
+
+    bus.subscribe(handler=slow)
+    await execute_with_events(_build_simple_graph(), bus, "slow")
+
+    assert delayed == events
+    assert [e.place_token_counts for e in delayed if isinstance(e, TokensUpdated)] == [
+        {"Input": 1, "Output": 0},
+        {"Input": 0, "Output": 0},
+        {"Input": 0, "Output": 1},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_run_stops_blocked_deliveries():
+    bus = create_event_bus()
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def subscriber(event):
+        try:
+            await blocked.wait()
+        finally:
+            stopped.set()
+
+    async def body(x: int) -> int:
+        started.set()
+        await blocked.wait()
+        return x
+
+    bus.subscribe(TransitionFired, handler=subscriber)
+    graph = _single_transition_graph(body, [1])
+    task = asyncio.create_task(execute_with_events(graph, bus, "cancel"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        blocked.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_leaves_the_callers_log_intact_and_counts_only_new_firings():
+    bus = create_event_bus()
+    events = _recorder(bus)
+    graph = _build_simple_graph()
+    graph.record_events = True
+
+    await execute_with_events(graph, bus, "first")
+    assert [type(event).__name__ for event in graph.drain_events()] == ["Launched", "Landed"]
+    size = len(events)
+    await execute_with_events(graph, bus, "second")
+    assert [e.event_type for e in events[size:]] == [
+        "pipeline_started",
+        "tokens_updated",
+        "pipeline_completed",
+    ]
+    assert events[-1].transitions_fired == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_run_detaches_its_observer_before_retry():
+    bus = create_event_bus()
+    events = _recorder(bus)
+    graph = _single_transition_graph(_raise, [1])
+
+    with pytest.raises(RuntimeError):
+        await execute_with_events(graph, bus, "first")
+    size = len(events)
+    with pytest.raises(RuntimeError):
+        await execute_with_events(graph, bus, "retry")
+
+    assert [e.pipeline_name for e in events[size:] if isinstance(e, TransitionFired)] == ["retry"]
+    assert events[-1].transitions_fired == 0
