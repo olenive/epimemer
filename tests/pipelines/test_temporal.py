@@ -90,6 +90,22 @@ class TestConcreteDates:
         label a mark can be titled with."""
         assert only("on 12 March 1997 he resigned").text == "12 March 1997"
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "3\u00a0March\u00a02021",
+            "March\u202f3, 2021",
+            "March\u00a02021",
+            "from 1990\u00a0to 1995",
+            "the 19th\u00a0century",
+        ],
+    )
+    def test_a_no_break_space_separates_the_words_of_a_date(self, text):
+        """Typeset text joins a date with a no-break space so it cannot wrap."""
+        found = detect_temporal_expressions(text)
+
+        assert [expression.text for expression in found] == [text.removeprefix("the ")]
+
 
 class TestRanges:
     @pytest.mark.parametrize(

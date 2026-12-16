@@ -57,6 +57,15 @@ make test-postgres PG_PORT=5434
 A skipped parameter is reported as a pass, so check that the run says
 `passed` with nothing skipped.
 
+`tests/properties/` holds property tests written with Hypothesis, on
+strategies from `tests/strategies.py`. They run in the default suite at 75
+examples each, with a fixed seed in CI. Run them harder after changing a pure
+function they cover:
+
+```bash
+HYPOTHESIS_PROFILE=thorough uv run python -m pytest tests/properties -q
+```
+
 ### The visualiser
 
 The page the hub serves is built in the

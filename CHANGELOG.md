@@ -4,6 +4,36 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] — 2026-12-16
+
+### Fixed
+
+Defects found by property tests, which run in the default suite.
+
+- Two claims that cannot both hold are found to overlap in time when one of
+  them has an open end and a source saw it still holding: "since 1991, seen
+  holding in 2020" overlaps "1995 to 2000". Only a witness date falling
+  inside the other period used to count. A moment before a period's stated
+  start no longer counts as inside it.
+- A merged node keeps the judge who rated its importance. The rating and its
+  date survived a merge and the judge was dropped.
+- A date whose month is spelled with a long s or a dotless i ("Auguſt 1850")
+  is passed over. It used to stop the store with an error.
+- Search results whose retired versions supersede one another in a loop that
+  also leads out of it are all returned. An earlier version could be attached
+  to a node that was itself folded away, and so go missing.
+- Keyword search matches a word written with a compatibility capital, such
+  as a script capital or a Roman numeral character.
+- `apply_reflection` refuses a field that should be a list and is not, and a
+  supersession reason that is not text, by naming the problem. Each used to
+  fail with an internal error.
+- A bundle holding a Unicode line separator inside a text imports. The
+  importer used to split the line there and call the bundle damaged.
+- A timeline range query whose window opens near year 1 returns its points.
+  It used to fail with an overflow.
+- A merged node whose surviving validity periods repeat one period lists it
+  once.
+
 ## [0.5.2] — 2026-11-21
 
 ### Added

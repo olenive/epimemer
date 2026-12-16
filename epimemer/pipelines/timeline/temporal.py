@@ -71,7 +71,11 @@ _MONTHS = {
         start=1,
     )
 }
-_MONTH_NAMES = "|".join(_MONTHS)
+# ASCII only. Ignoring case the Unicode way lets a long s or a dotless i stand
+# for the plain letter, and the name matched is then missing from `_MONTHS`.
+# The scope stops at the names, so the whitespace around them stays Unicode
+# and a date joined by a no-break space still reads.
+_MONTH_NAMES = f"(?a:{'|'.join(_MONTHS)})"
 
 # A number that is part of a longer number, a decimal, or hyphenated into an
 # identifier is not a year. This guard sits on both ends of every year match.
@@ -239,7 +243,7 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
         re.compile(
             rf"(?P<expr>(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<month>{_MONTH_NAMES})"
             rf"\s+{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
-            re.IGNORECASE | re.ASCII,
+            re.IGNORECASE,
         ),
         _named_day,
     ),
@@ -247,7 +251,7 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
         re.compile(
             rf"(?P<expr>(?P<month>{_MONTH_NAMES})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+"
             rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
-            re.IGNORECASE | re.ASCII,
+            re.IGNORECASE,
         ),
         _named_day,
     ),
@@ -266,7 +270,7 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
         re.compile(
             rf"(?P<expr>(?P<month>{_MONTH_NAMES})\s+"
             rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
-            re.IGNORECASE | re.ASCII,
+            re.IGNORECASE,
         ),
         _named_month,
     ),
@@ -274,7 +278,7 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
         re.compile(
             rf"(?P<expr>(?:from|between)\s+{_year_group('first')}"
             rf"\s+(?:to|and)\s+{_year_group('last')})",
-            re.IGNORECASE | re.ASCII,
+            re.IGNORECASE,
         ),
         _year_range,
     ),
@@ -292,10 +296,7 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
         _decade,
     ),
     (
-        re.compile(
-            r"(?P<expr>(?P<century>\d{1,2})(?:st|nd|rd|th)\s+century)",
-            re.IGNORECASE | re.ASCII,
-        ),
+        re.compile(r"(?P<expr>(?P<century>\d{1,2})(?:st|nd|rd|th)\s+century)", re.IGNORECASE),
         _century,
     ),
     (
