@@ -45,6 +45,14 @@ BENCH_N ?= 100,1000
 test:
 	uv run python -m pytest tests/ -q
 
+# On fresh CI runners, fetch the database before starting the tests. Only
+# retry the download. A failing test must still fail on its first run.
+.PHONY: pull-surreal pull-postgres
+pull-surreal: IMAGE = $(SURREAL_IMAGE)
+pull-postgres: IMAGE = $(PG_IMAGE)
+pull-surreal pull-postgres:
+	@docker pull "$(IMAGE)" || { sleep 15; docker pull "$(IMAGE)"; }
+
 # Measurements, not assertions: run on demand, never in CI. Set
 # EPIMEMER_BENCH_URL to add a real SurrealDB backend alongside mem://.
 # BENCH_N overrides the sizes, e.g. `make bench BENCH_N=100,1000,10000`.
