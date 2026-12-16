@@ -17,7 +17,9 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "petritype>=0.3.1",
+    # Capped below 0.7, which renamed the net classes and the module that
+    # holds them; the cap lifts when the pipelines move to the new names.
+    "petritype>=0.3.1,<0.7",
     "numpy>=2.0",
     # Floor is the release that fixed four input-validation advisories, and
     # every MCP tool argument is validated through pydantic.

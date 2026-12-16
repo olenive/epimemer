@@ -712,7 +712,7 @@ requires-dist = [
     { name = "grpcio", marker = "extra == 'gcs'", specifier = ">=1.83.2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.137.2" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "petritype", specifier = ">=0.3.1" },
+    { name = "petritype", specifier = ">=0.3.1,<0.7" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.9" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.2" },

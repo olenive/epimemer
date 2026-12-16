@@ -8,6 +8,12 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- A new install starts. Petritype 0.7.0, published on 15 December 2026,
+  renamed the module the pipelines import, and every earlier release of
+  Epimemer accepts any Petritype version, so a server installed or upgraded
+  since then stops at startup with `ModuleNotFoundError`. This release
+  requires Petritype below 0.7.
+
 Defects found by property tests, which run in the default suite.
 
 - Two claims that cannot both hold are found to overlap in time when one of
