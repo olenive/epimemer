@@ -45,13 +45,21 @@ BENCH_N ?= 100,1000
 test:
 	uv run python -m pytest tests/ -q
 
-# On fresh CI runners, fetch the database before starting the tests. Only
-# retry the download. A failing test must still fail on its first run.
+# Some CI runners cannot pull from Docker Hub. The fallback uses the exact
+# image digests tested locally. An override or new tag needs its own digest.
 .PHONY: pull-surreal pull-postgres
-pull-surreal: IMAGE = $(SURREAL_IMAGE)
-pull-postgres: IMAGE = $(PG_IMAGE)
+pull-surreal: IMAGE_VAR = SURREAL_IMAGE
+pull-postgres: IMAGE_VAR = PG_IMAGE
 pull-surreal pull-postgres:
-	@docker pull "$(IMAGE)" || { sleep 15; docker pull "$(IMAGE)"; }
+	@image="$($(IMAGE_VAR))"; \
+	docker pull "$$image" && exit 0; \
+	test -n "$$GITHUB_ENV" || exit 1; \
+	case "$$image" in \
+		surrealdb/surrealdb:v4.0.1) mirror=mirror.gcr.io/surrealdb/surrealdb@sha256:408eb8e5c9436670525e2bc2634b1e50ba74ce1b447eaf0094c35f73b67f9cb6 ;; \
+		postgres:17-alpine) mirror=mirror.gcr.io/library/postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32 ;; \
+		*) exit 1 ;; \
+	esac; \
+	docker pull "$$mirror" && echo "$(IMAGE_VAR)=$$mirror" >> "$$GITHUB_ENV"
 
 # Measurements, not assertions: run on demand, never in CI. Set
 # EPIMEMER_BENCH_URL to add a real SurrealDB backend alongside mem://.
