@@ -213,6 +213,19 @@ class TestWhatItRefusesToMatch:
     def test_ignores_years_outside_the_plausible_range(self, text):
         assert detect_temporal_expressions(text) == []
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "augu\u017ft 2024",
+            "12 augu\u017ft 2024",
+            "augu\u017ft 12, 2024",
+            "\u017feptember 2024",
+        ],
+    )
+    def test_unicode_long_s_does_not_match_ascii_months_or_raise(self, text):
+        """Unicode case-folding maps long-s to s; ASCII matching avoids KeyError."""
+        assert detect_temporal_expressions(text) == []
+
 
 class TestTheTighteningKeepsGenuineExpressions:
     """The expressions the vague rule must not take down with it."""

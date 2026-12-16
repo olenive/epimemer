@@ -21,6 +21,7 @@ from epimemer.core.types import (
     EmbeddingRecord,
     Fact,
     Inference,
+    JudgeRef,
     LifecycleEpisode,
     Metacontext,
     NodeEdge,
@@ -581,6 +582,33 @@ class TestMergedValueSignal:
         """Silently returning defaults would look like a merge that lost everything."""
         with pytest.raises(ValueError):
             merged_value_signal([])
+
+    def test_importance_judged_by_follows_latest_judgment_and_breaks_ties_deterministically(self):
+        older, newer = self._at(200), self._at(10)
+        judge_a = JudgeRef(agent_id="agent-a", digest="d1")
+        judge_b = JudgeRef(agent_id="agent-b", digest="d2")
+
+        # Single-signal idempotence with and without timestamp.
+        with_ts = ValueSignal(importance_judged_at=newer, importance_judged_by=judge_a)
+        without_ts = ValueSignal(importance_judged_by=judge_a)
+        assert merged_value_signal([with_ts]) == with_ts
+        assert merged_value_signal([without_ts]) == without_ts
+
+        # Latest judgment's judge wins.
+        s_old = ValueSignal(importance_judged_at=older, importance_judged_by=judge_a)
+        s_new = ValueSignal(importance_judged_at=newer, importance_judged_by=judge_b)
+        assert merged_value_signal([s_old, s_new]).importance_judged_by == judge_b
+        assert merged_value_signal([s_new, s_old]).importance_judged_by == judge_b
+
+        # Newer timestamp without a judge does not inherit an older judge.
+        s_new_anon = ValueSignal(importance_judged_at=newer)
+        assert merged_value_signal([s_old, s_new_anon]).importance_judged_by is None
+
+        # Tie at the same instant breaks deterministically by (agent_id, digest).
+        s_tie_a = ValueSignal(importance_judged_at=newer, importance_judged_by=judge_a)
+        s_tie_b = ValueSignal(importance_judged_at=newer, importance_judged_by=judge_b)
+        assert merged_value_signal([s_tie_a, s_tie_b]) == merged_value_signal([s_tie_b, s_tie_a])
+        assert merged_value_signal([s_tie_b, s_tie_a]).importance_judged_by == judge_a
 
 
 class TestRawDocument:

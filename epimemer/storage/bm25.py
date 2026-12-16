@@ -61,8 +61,10 @@ def _fold(token: str) -> str:
     content lexically unreachable here, and disagreeing with the engine about a
     corpus neither of them ranks well is the cheaper of the two errors.
     """
-    decomposed = unicodedata.normalize("NFKD", token.lower())
-    return "".join(char for char in decomposed if not unicodedata.combining(char))
+    decomposed = unicodedata.normalize("NFKD", token)
+    stripped = "".join(char for char in decomposed if not unicodedata.combining(char))
+    lowered = unicodedata.normalize("NFKD", stripped.lower())
+    return "".join(char for char in lowered if not unicodedata.combining(char))
 
 
 def contains_term(text: str, term: str) -> bool:

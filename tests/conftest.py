@@ -20,13 +20,23 @@ Tests that are specific to one backend's internals belong in
 their own store rather than take this fixture.
 """
 
+import os
+
 import pytest
+from hypothesis import settings as hypothesis_settings
 
 from epimemer.core.types import BASE_METACONTEXT_ID, Metacontext
 from epimemer.storage.memory import InMemoryStorage
 from epimemer.storage.sqlite_adapter import SQLiteStorage
 from epimemer.storage.surrealdb_adapter import SurrealDBStorage
 from tests.postgres_store import clean_postgres_store
+
+hypothesis_settings.register_profile("default", max_examples=75, deadline=None)
+hypothesis_settings.register_profile("ci", max_examples=75, deadline=None, derandomize=True)
+hypothesis_settings.register_profile("thorough", max_examples=500, deadline=None)
+hypothesis_settings.load_profile(
+    os.environ.get("HYPOTHESIS_PROFILE", "ci" if os.environ.get("CI") else "default")
+)
 
 
 async def _set_up(store):

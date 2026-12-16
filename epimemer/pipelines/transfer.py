@@ -645,7 +645,10 @@ def _rows(files: dict[str, bytes], section: str) -> list[dict]:
             f"empty, so a missing file means the bundle is damaged."
         )
     text = files[name].decode("utf-8")
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+    # Split on LF only: `str.splitlines()` also splits on Unicode line
+    # separators (U+0085, U+2028, U+2029) that `json.dumps(..., ensure_ascii=False)`
+    # leaves unescaped inside JSON strings.
+    return [json.loads(line) for line in text.split("\n") if line.strip()]
 
 
 def read_bundle(path: str | Path) -> Bundle:

@@ -120,11 +120,48 @@ async def fold_lineage(
             cycle = path[path.index(behind[0]) :]
             return min(cycle, key=lambda dst: rank[dst])
 
+    raw_host = {
+        node.id: (
+            host_for(node.id)
+            if node.status in SUPERSEDED_STATUSES and node.id not in protected
+            else node.id
+        )
+        for node in nodes
+    }
+
+    resolved: dict[str, str] = {}
+
+    def resolve(node_id: str) -> str:
+        """Compress `raw_host` to its terminal host so every host survives in `kept`.
+
+        A cycle with an exit edge can leave `raw_host[a] = b` while `raw_host[b] = c`
+        (or a cycle in `raw_host` itself). Following `raw_host` to its fixed point, or
+        to the best-ranked node of any `raw_host` cycle, guarantees `resolve(resolve(x))
+        == resolve(x)` for every node while leaving fixed points (active and protected
+        nodes) untouched.
+        """
+        if node_id in resolved:
+            return resolved[node_id]
+        trail: list[str] = []
+        seen: dict[str, int] = {}
+        current = node_id
+        while current not in resolved and current not in seen:
+            seen[current] = len(trail)
+            trail.append(current)
+            current = raw_host[current]
+        if current in resolved:
+            host = resolved[current]
+        else:
+            cycle = trail[seen[current] :]
+            host = min(cycle, key=lambda nid: rank[nid])
+        for nid in trail:
+            resolved[nid] = host
+        return host
+
     kept: list[EpistemicNode] = []
     lineage: dict[str, list[EpistemicNode]] = {}
     for node in nodes:
-        foldable = node.status in SUPERSEDED_STATUSES and node.id not in protected
-        host = host_for(node.id) if foldable else node.id
+        host = resolve(node.id)
         if host == node.id:
             kept.append(node)
         else:

@@ -145,7 +145,7 @@ def get_in_range(
         return []
 
     longest = max(
-        ((tp.end - tp.start) for tp in dated if tp.end is not None),
+        ((tp.end - tp.start) for tp in dated if tp.end is not None and tp.end > tp.start),
         default=timedelta(0),
     )
 
@@ -154,7 +154,10 @@ def get_in_range(
     # overlap, since every later point begins later still.
     stop = bisect_right(starts, end)
     # The earliest point that could still be running when the window opens.
-    first = bisect_left(starts, start - longest)
+    if start - datetime.min.replace(tzinfo=start.tzinfo) <= longest:
+        first = 0
+    else:
+        first = bisect_left(starts, start - longest)
 
     return [tp for tp in dated[first:stop] if (tp.end if tp.end is not None else tp.start) >= start]
 

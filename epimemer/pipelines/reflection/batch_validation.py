@@ -128,7 +128,19 @@ RETIRED_KEYS: dict[str, dict[str, str]] = {
 
 
 def _is_list(value: object) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+
+
+def _is_valid_datetime(value: object) -> bool:
+    if isinstance(value, datetime):
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _entry_problems(field: str, entry: object) -> list[str]:
@@ -157,18 +169,17 @@ def _entry_problems(field: str, entry: object) -> list[str]:
         pair = entry["pair"]
         if _is_list(pair) and len(pair) != 2:
             problems.append(f"'pair' names {len(pair)} thing(s); a verdict is about two")
-    if field == "supersessions" and entry["because"] not in SUPERSESSION_REASONS:
+    if field == "supersessions" and (
+        not isinstance(entry["because"], str) or entry["because"] not in SUPERSESSION_REASONS
+    ):
         problems.append(
             f"'because' is {entry['because']!r}, and the supersession reasons "
             f"are a closed set: {', '.join(sorted(SUPERSESSION_REASONS))}. It "
             f"is a judgment about what happened — if you cannot tell which, "
             f"leave the pair contested rather than guessing."
         )
-    if field in DATED and not isinstance(entry["at"], datetime):
-        try:
-            datetime.fromisoformat(entry["at"])
-        except TypeError, ValueError:
-            problems.append(f"'at' is neither a datetime nor an ISO-8601 string: {entry['at']!r}")
+    if field in DATED and not _is_valid_datetime(entry["at"]):
+        problems.append(f"'at' is neither a datetime nor an ISO-8601 string: {entry['at']!r}")
     for key in NON_BLANK.get(field, ()):
         if not isinstance(entry[key], str) or not entry[key].strip():
             problems.append(f"{key!r} must be prose saying why, not {entry[key]!r}")
@@ -189,13 +200,37 @@ def malformed_entries(
     """
     found: list[MalformedEntry] = []
     for field in REQUIRED_KEYS:
-        for index, entry in enumerate(batch.get(field) or []):
+        entries = batch.get(field)
+        if entries is None:
+            continue
+        if not _is_list(entries):
+            found.append(
+                MalformedEntry(
+                    field=field,
+                    index=0,
+                    problem=f"{field!r} must be a list, not {type(entries).__name__}",
+                )
+            )
+            continue
+        for index, entry in enumerate(entries):
             found.extend(
                 MalformedEntry(field=field, index=index, problem=problem)
                 for problem in _entry_problems(field, entry)
             )
     for field in ID_VALUED:
-        for index, node_id in enumerate(batch.get(field) or []):
+        entries = batch.get(field)
+        if entries is None:
+            continue
+        if not _is_list(entries):
+            found.append(
+                MalformedEntry(
+                    field=field,
+                    index=0,
+                    problem=f"{field!r} must be a list, not {type(entries).__name__}",
+                )
+            )
+            continue
+        for index, node_id in enumerate(entries):
             if not isinstance(node_id, str):
                 found.append(
                     MalformedEntry(

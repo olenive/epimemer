@@ -248,8 +248,8 @@ def merged_validity(
     Exact duplicates are dropped: one source asserting the same period twice is
     one assertion, and a repeated entry would later read as two.
     """
-    merged = list(kept)
-    for interval in folded:
+    merged: list[ValidityInterval] = []
+    for interval in (*kept, *folded):
         if interval not in merged:
             merged.append(interval)
     return merged
@@ -493,47 +493,77 @@ def _reaches_no_later_than(earlier: datetime | None, later: datetime | None) -> 
     return earlier is not None and later is not None and earlier <= later
 
 
-def _definitely_contains(interval: ValidityInterval, moment: datetime) -> bool:
-    """Whether the interval's own endpoints put `moment` inside it, half-open."""
-    return _reaches_no_later_than(_start_position(interval.start), moment) and _strictly_earlier(
-        moment, _end_position(interval.end)
+def _provably_held_span(
+    interval: ValidityInterval,
+) -> tuple[datetime, datetime, bool] | None:
+    """The `(lower, upper, upper_inclusive)` span `interval` provably covers, or `None`.
+
+    The lower bound is always closed: a located or unbounded `start` if present,
+    otherwise the witness point. The upper bound is an exclusive located or
+    unbounded `end` if present, otherwise an inclusive witness point. Either
+    bound being absent means no single moment is provably covered.
+    """
+    start = _start_position(interval.start)
+    end = _end_position(interval.end)
+    witness = located(interval.witnessed_at)
+
+    lower = start if start is not None else witness
+    if end is not None:
+        upper: datetime | None = end
+        upper_inclusive = False
+    elif witness is not None:
+        upper = witness
+        upper_inclusive = True
+    else:
+        upper = None
+        upper_inclusive = False
+
+    if lower is None or upper is None:
+        return None
+    non_empty = (
+        _reaches_no_later_than(lower, upper) if upper_inclusive else _strictly_earlier(lower, upper)
     )
+    if not non_empty:
+        return None
+    return lower, upper, upper_inclusive
 
 
 def _definitely_holds_at(interval: ValidityInterval, moment: datetime) -> bool:
     """Whether the interval provably contains `moment`, its witness included.
 
-    `_definitely_contains` above asks the endpoints alone, which is what the
-    overlap rule wants of *another* interval's witness. Asked about a moment of
-    the caller's choosing, an interval's **own** witness answers where an
-    endpoint cannot — and it has to, or the commonest shape of a current claim
-    is unreadable. *"Called Saint Petersburg since 1991"* has a located start
-    and an **unknown** end (the claim may stop tomorrow; `unbounded` would say it
-    never can), so its endpoints alone conclude nothing about 2010. A witness in
-    2020 does: the period was still running then, so 2010 is inside it.
+    Asked about a moment of the caller's choosing, an interval's **own** witness
+    answers where an endpoint cannot, and it has to, or the commonest shape of a
+    current claim is unreadable. *"Called Saint Petersburg since 1991"* has a
+    located start and an **unknown** end (the claim may stop tomorrow;
+    `unbounded` would say it never can), so its endpoints alone conclude nothing
+    about 2010. A witness in 2020 does: the period was still running then, so
+    2010 is inside it.
 
     A witness reaches from itself back to the start and forward to itself, and no
-    further. The same interval says nothing about 2021 — the end is still
-    unknown, and this is the reach of an inside bound rather than a new endpoint.
+    further. The same interval says nothing about 2021: the end is still unknown,
+    and this is the reach of an inside bound rather than a new endpoint.
     """
-    witness = located(interval.witnessed_at)
-    at_or_after_start = _reaches_no_later_than(_start_position(interval.start), moment) or (
-        witness is not None and witness <= moment
+    span = _provably_held_span(interval)
+    if span is None:
+        return False
+    lower, upper, upper_inclusive = span
+    at_or_after_lower = _reaches_no_later_than(lower, moment)
+    before_upper = (
+        _reaches_no_later_than(moment, upper)
+        if upper_inclusive
+        else _strictly_earlier(moment, upper)
     )
-    before_end = _strictly_earlier(moment, _end_position(interval.end)) or (
-        witness is not None and moment <= witness
-    )
-    return at_or_after_start and before_end
+    return at_or_after_lower and before_upper
 
 
 def _definitely_overlap(a: ValidityInterval, b: ValidityInterval) -> bool:
     """Whether some moment is provably inside both.
 
-    Endpoints answer it when they are located enough to. Witness points answer
-    it when they are not: two facts whose periods are entirely unknown, each
-    asserted as of the same moment, provably held together at that moment —
-    which is the whole reason witness points exist, since the soundness check
-    would otherwise never fire on undated sources.
+    Endpoints answer it when they are located enough to (including an unbounded
+    interval overlapping an undated one, since every non-empty interval contains
+    some moment). Otherwise, if both intervals have non-empty provably-held
+    spans (accounting for witnesses), they overlap exactly when those spans
+    intersect.
 
     Witnesses can only ever *add* an overlap, never an ordering: a witness bounds
     one endpoint from the inside, and an inside bound can show a period reaches a
@@ -544,11 +574,15 @@ def _definitely_overlap(a: ValidityInterval, b: ValidityInterval) -> bool:
     ):
         return True
 
-    witness_a, witness_b = located(a.witnessed_at), located(b.witnessed_at)
-    if witness_a is not None and witness_a == witness_b:
-        return True
-    if witness_a is not None and _definitely_contains(b, witness_a):
-        return True
-    if witness_b is not None and _definitely_contains(a, witness_b):
-        return True
-    return False
+    span_a, span_b = _provably_held_span(a), _provably_held_span(b)
+    if span_a is None or span_b is None:
+        return False
+    lo_a, hi_a, incl_a = span_a
+    lo_b, hi_b, incl_b = span_b
+    a_starts_before_b_ends = (
+        _reaches_no_later_than(lo_a, hi_b) if incl_b else _strictly_earlier(lo_a, hi_b)
+    )
+    b_starts_before_a_ends = (
+        _reaches_no_later_than(lo_b, hi_a) if incl_a else _strictly_earlier(lo_b, hi_a)
+    )
+    return a_starts_before_b_ends and b_starts_before_a_ends

@@ -7,7 +7,7 @@ in pairs — what it concludes, and what it declines to conclude from data that
 looks almost sufficient.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -270,6 +270,41 @@ class TestWitnessPointsCarryUndatedSources:
         assert compare_intervals(witnessed, later) is TemporalRelation.UNKNOWN
         assert compare_intervals(later, witnessed) is TemporalRelation.UNKNOWN
 
+    def test_overlapping_provably_held_spans_from_witnesses_overlap(self):
+        """Two open-ended spans whose witness-bounded cores overlap provably share a moment."""
+        first = _span(start=_at(2000), witnessed_at=_at(2020))
+        second = _span(start=_at(2005), witnessed_at=_at(2025))
+
+        assert compare_intervals(first, second) is TemporalRelation.OVERLAP
+        assert compare_intervals(second, first) is TemporalRelation.OVERLAP
+
+    def test_unbounded_start_witnessed_at_exclusive_end_overlaps_half_open_span(self):
+        """(-inf, t+1us] and [t, t+1us) both provably hold at t."""
+        t = datetime(2020, 1, 1, tzinfo=UTC)
+        t_plus = t + timedelta(microseconds=1)
+        unbounded_witnessed = _span(
+            start=UnboundedInstant(), witnessed_at=PreciseInstant(at=t_plus)
+        )
+        narrow = _span(start=PreciseInstant(at=t), end=PreciseInstant(at=t_plus))
+
+        assert compare_intervals(unbounded_witnessed, narrow) is TemporalRelation.OVERLAP
+        assert compare_intervals(narrow, unbounded_witnessed) is TemporalRelation.OVERLAP
+
+    def test_non_overlapping_witness_cores_stay_unknown_or_ordered(self):
+        """Intervals that cannot provably share a moment never report overlap."""
+        t = datetime(2020, 1, 1, tzinfo=UTC)
+        t_minus = t - timedelta(microseconds=1)
+        starts_at_t = _span(start=PreciseInstant(at=t), witnessed_at=PreciseInstant(at=t))
+        ends_at_t = _span(start=PreciseInstant(at=t_minus), end=PreciseInstant(at=t))
+
+        assert compare_intervals(ends_at_t, starts_at_t) is TemporalRelation.BEFORE
+        assert compare_intervals(starts_at_t, ends_at_t) is TemporalRelation.AFTER
+
+        early_open = _span(start=_at(2000), witnessed_at=_at(2004))
+        late_open = _span(start=_at(2005), witnessed_at=_at(2010))
+        assert compare_intervals(early_open, late_open) is TemporalRelation.UNKNOWN
+        assert compare_intervals(late_open, early_open) is TemporalRelation.UNKNOWN
+
 
 class TestClocksDoNotConvert:
     """Cross-clock comparison is `unknown`, never disjoint.
@@ -351,6 +386,15 @@ class TestCollapsingTwoEdgesToOneSourceKeepsBothPeriods:
         merged_validity(kept, [_span(start=_at(2024))])
 
         assert len(kept) == 1
+
+    def test_duplicates_already_in_kept_are_dropped_in_first_seen_order(self):
+        first = _span(start=_at(1997), end=_at(2010))
+        second = _span(start=_at(2024))
+
+        assert merged_validity([first, first.model_copy(deep=True), second], [first]) == [
+            first,
+            second,
+        ]
 
 
 class TestAskingWhetherAClaimHeldAtAMoment:

@@ -804,6 +804,21 @@ def _highest(values: Iterable[float | None]) -> float | None:
     return max(rated) if rated else None
 
 
+def _judge_for_latest(
+    signals: Sequence[ValueSignal], latest_judged_at: datetime | None
+) -> JudgeRef | None:
+    """The judge paired with `latest_judged_at`, breaking ties deterministically."""
+    if latest_judged_at is not None:
+        judges = [
+            s.importance_judged_by
+            for s in signals
+            if s.importance_judged_at == latest_judged_at and s.importance_judged_by is not None
+        ]
+    else:
+        judges = [s.importance_judged_by for s in signals if s.importance_judged_by is not None]
+    return min(judges, key=lambda j: (j.agent_id, j.digest)) if judges else None
+
+
 def merged_value_signal(signals: Sequence[ValueSignal]) -> ValueSignal:
     """Combine the signals of nodes being collapsed into one replacement.
 
@@ -845,15 +860,23 @@ def merged_value_signal(signals: Sequence[ValueSignal]) -> ValueSignal:
       way the clocks do, and a merge of unrated nodes stays unrated rather than
       inventing a judgment.
 
+    - `importance_judged_by` travels with `importance_judged_at`: when a latest
+      judgment timestamp exists, the judge is taken from signals stamped with
+      that exact instant; when no timestamp exists, any recorded judge is kept.
+      Ties between distinct judges break deterministically by
+      `(agent_id, digest)` so merging stays commutative.
+
     Requires at least one signal; merging nothing has no meaning.
     """
     if not signals:
         raise ValueError("merged_value_signal requires at least one signal")
+    latest_judged_at = _latest(s.importance_judged_at for s in signals)
     return ValueSignal(
         confidence=_highest(s.confidence for s in signals),
         importance=max(s.importance for s in signals),
         retrieved_at=_latest(s.retrieved_at for s in signals),
-        importance_judged_at=_latest(s.importance_judged_at for s in signals),
+        importance_judged_at=latest_judged_at,
+        importance_judged_by=_judge_for_latest(signals, latest_judged_at),
     )
 
 

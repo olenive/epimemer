@@ -220,6 +220,15 @@ class TestGetInRange:
         results = get_in_range(tl, _dt(1990), _dt(1991))
         assert [tp.label for tp in results] == ["the long one", "the year"]
 
+    def test_window_near_datetime_min_does_not_overflow(self):
+        """A long interval must not underflow datetime.min when querying early dates."""
+        tl = Timeline(name="test")
+        tl, _ = add_timepoint(tl, start=_dt(1, 1, 1), end=_dt(1, 6, 1), label="earliest")
+        tl, _ = add_timepoint(tl, start=_dt(500), end=_dt(1500), label="millennium")
+
+        results = get_in_range(tl, _dt(1, 1, 1), _dt(10, 1, 1))
+        assert [tp.label for tp in results] == ["earliest"]
+
 
 class TestReorderTimepoints:
     def test_sorts_by_start_datetime(self):

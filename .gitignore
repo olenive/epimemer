@@ -1,6 +1,7 @@
 # Caches
 .DS_Store
-__pycache__
+.hypothesis/
+__pycache__/
 *.pyc
 *.pyo
 *.pyd
