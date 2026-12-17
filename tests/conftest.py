@@ -87,11 +87,13 @@ def _no_settings_file(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _settings_come_from_the_test(_no_settings_file, monkeypatch):
-    """Point every test at an empty settings file.
+    """Point every test at empty settings files.
 
     A checkout may hold an `epimemer.toml` of its owner's, naming a real
-    graph, and a test that read it would run against that graph. Naming a file
-    passes over the one in the working directory. A test about finding the
-    file removes the variable.
+    graph, and a test that read it would run against that graph. The owner's
+    home may hold a settings file too. Naming a file passes over the one in
+    the working directory or the home. A test about finding a file removes
+    its variable.
     """
     monkeypatch.setenv("EPIMEMER_CONFIG", str(_no_settings_file))
+    monkeypatch.setenv("EPIMEMER_USER_CONFIG", str(_no_settings_file))

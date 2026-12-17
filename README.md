@@ -219,9 +219,25 @@ also keeps the cache warm.
 
 ## Configuration
 
-Configuration is `EPIMEMER_` environment variables. Those that say where a
-graph lives can go in an `epimemer.toml` in the project directory instead,
-which the server and the `epimemer` command both read when started there:
+Configuration is `EPIMEMER_` environment variables, and two optional settings
+files that the server and the `epimemer` command both read. A key in either
+file is a variable's name without the prefix.
+
+`~/.epimemer/config.toml` is your own, for what is the same in every project:
+
+```toml
+backup_destination = "~/.epimemer-backups/"
+backup_keep = 10
+log_file = "/tmp/epimemer-{graph}.log"
+```
+
+It takes any setting in the table below except `surrealdb_user`,
+`surrealdb_pass` and `postgres_dsn`, which are read from the environment
+alone. `{graph}` in `log_file` stands for the graph the server opens, so one
+line gives each project its own log.
+
+An `epimemer.toml` in a project directory says where that project's graph
+lives:
 
 ```toml
 storage_backend = "surrealdb"
@@ -229,15 +245,17 @@ surrealdb_url = "ws://localhost:8000/rpc"
 graph = "my-project"
 ```
 
-The keys are `storage_backend`, `surrealdb_url`, `surrealdb_namespace`,
-`sqlite_dir` and `graph`: each variable's name without the prefix. A variable
-wins over the file. Every other setting, credentials and approved judges
-included, is read from the environment alone, and a file that names one is
-refused.
+Its keys are `storage_backend`, `surrealdb_url`, `surrealdb_namespace`,
+`sqlite_dir` and `graph`. A project directory may be one somebody else wrote,
+so a file there that names any other setting is refused.
+
+A variable wins over the project's file, which wins over your own. A leading
+`~` in a path is your home directory.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EPIMEMER_CONFIG` | (empty) | A settings file to read in place of `epimemer.toml` in the working directory, for a client that starts the server somewhere else |
+| `EPIMEMER_USER_CONFIG` | (empty) | A settings file to read in place of `~/.epimemer/config.toml` |
 | `EPIMEMER_STORAGE_BACKEND` | `memory` | `memory`, `surrealdb`, `sqlite` or `postgres` |
 | `EPIMEMER_SURREALDB_URL` | `ws://localhost:8000/rpc` | SurrealDB connection URL |
 | `EPIMEMER_SURREALDB_USER` | `root` | SurrealDB username |
@@ -272,7 +290,7 @@ refused.
 | `EPIMEMER_VIZ_AUTOSPAWN` | `true` | Spawn a hub automatically if none is running |
 | `EPIMEMER_VIZ_BUNDLE_DIR` | (unset) | A directory whose `index.html` the hub shows as its page, in place of the fetched visualiser. For a visualiser you built yourself |
 | `EPIMEMER_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `EPIMEMER_LOG_FILE` | (stderr) | Path to log file (see below) |
+| `EPIMEMER_LOG_FILE` | (stderr) | Path to log file (see below). `{graph}` in it becomes the graph the server opens |
 
 **Set `EPIMEMER_LOG_FILE`.** When a client reports nothing beyond a connection
 that failed, this file is where the reason is: a server that dies during

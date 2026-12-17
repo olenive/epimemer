@@ -1,8 +1,10 @@
-"""The settings file: `epimemer.toml` in the directory a command starts in.
+"""The settings files: `epimemer.toml` in the directory a command starts in,
+and the user's own under their home directory.
 
 The server and the `epimemer` CLI are separate processes that each read their
 settings for themselves. A file both read is what lets a command typed in the
 project directory reach the store the server writes to, with nothing repeated.
+The user's file holds what is the same for every project on the machine.
 """
 
 from pathlib import Path
@@ -10,7 +12,13 @@ from pathlib import Path
 import pytest
 
 from epimemer.cli import main
-from epimemer.mcp.config import ConfigFileError, load_config
+from epimemer.mcp.config import (
+    ConfigFileError,
+    ServerConfig,
+    load_config,
+    resolve_backup_destination,
+    resolve_log_file,
+)
 
 
 def _write(directory: Path, text: str) -> Path:
@@ -28,10 +36,22 @@ def here(tmp_path, monkeypatch) -> Path:
         "EPIMEMER_SURREALDB_URL",
         "EPIMEMER_SQLITE_DIR",
         "EPIMEMER_GRAPH",
+        "EPIMEMER_LOG_FILE",
+        "EPIMEMER_BACKUP_DESTINATION",
+        "EPIMEMER_BACKUP_KEEP",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+@pytest.fixture
+def user_file(here, tmp_path_factory, monkeypatch) -> Path:
+    """The user's own settings file, empty until a test writes to it."""
+    path = tmp_path_factory.mktemp("home") / "config.toml"
+    path.write_text("")
+    monkeypatch.setenv("EPIMEMER_USER_CONFIG", str(path))
+    return path
 
 
 class TestWhatTheFileSupplies:
@@ -125,6 +145,168 @@ class TestWhatTheFileRefuses:
 
         with pytest.raises(ConfigFileError, match="absent.toml"):
             load_config()
+
+
+class TestTheUsersOwnFile:
+    """What is the same for every project on a machine is written once."""
+
+    def test_it_holds_settings_a_projects_file_is_refused(self, user_file):
+        user_file.write_text(
+            'backup_destination = "/var/backups/epimemer"\n'
+            "backup_keep = 10\n"
+            "viz_enabled = false\n"
+            'approved_agents = ["critic", "editor"]\n'
+        )
+
+        config = load_config()
+
+        assert config.backup_destination == "/var/backups/epimemer"
+        assert config.backup_keep == 10
+        assert config.viz_enabled is False
+        assert config.approved_agents == ["critic", "editor"]
+        assert config.user_settings_file == str(user_file)
+
+    def test_the_projects_file_wins_over_it(self, here, user_file):
+        user_file.write_text('storage_backend = "sqlite"\ngraph = "everything"\n')
+        _write(here, 'graph = "tactics"\n')
+
+        config = load_config()
+
+        assert config.storage_backend == "sqlite"
+        assert config.graph == "tactics"
+
+    def test_the_environment_wins_over_it(self, user_file, monkeypatch):
+        user_file.write_text("backup_keep = 10\n")
+        monkeypatch.setenv("EPIMEMER_BACKUP_KEEP", "3")
+
+        assert load_config().backup_keep == 3
+
+    def test_it_is_found_under_the_home_directory(self, here, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        (home / ".epimemer").mkdir(parents=True)
+        found = home / ".epimemer" / "config.toml"
+        found.write_text("backup_keep = 4\n")
+        monkeypatch.delenv("EPIMEMER_USER_CONFIG")
+        monkeypatch.setenv("HOME", str(home))
+
+        config = load_config()
+
+        assert config.backup_keep == 4
+        assert config.user_settings_file == str(found)
+
+    def test_with_no_file_under_the_home_directory_nothing_is_read(
+        self, here, tmp_path, monkeypatch
+    ):
+        monkeypatch.delenv("EPIMEMER_USER_CONFIG")
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        assert load_config().user_settings_file == ""
+
+    def test_credentials_stay_in_the_environment(self, user_file):
+        user_file.write_text(
+            'surrealdb_user = "admin"\nsurrealdb_pass = "hunter2"\npostgres_dsn = "postgresql://x"\n'
+        )
+
+        with pytest.raises(ConfigFileError) as refused:
+            load_config()
+
+        message = str(refused.value)
+        assert "EPIMEMER_SURREALDB_USER" in message
+        assert "EPIMEMER_SURREALDB_PASS" in message
+        assert "EPIMEMER_POSTGRES_DSN" in message
+        assert "hunter2" not in message
+
+    def test_a_value_of_the_wrong_kind_is_named_without_its_value(self, user_file):
+        user_file.write_text('backup_keep = "plenty"\nstorage_backend = "sqllite"\n')
+
+        with pytest.raises(ConfigFileError) as refused:
+            load_config()
+
+        message = str(refused.value)
+        assert "`backup_keep` must be a whole number" in message
+        assert '`storage_backend` must be one of "memory"' in message
+        assert "plenty" not in message
+        assert "sqllite" not in message
+
+    def test_a_named_file_that_is_missing(self, here, monkeypatch):
+        monkeypatch.setenv("EPIMEMER_USER_CONFIG", str(here / "absent.toml"))
+
+        with pytest.raises(ConfigFileError, match="EPIMEMER_USER_CONFIG"):
+            load_config()
+
+    def test_a_projects_file_is_pointed_at_it(self, here):
+        _write(here, 'backup_destination = "s3://somebody-elses-bucket"\n')
+
+        with pytest.raises(ConfigFileError) as refused:
+            load_config()
+
+        message = str(refused.value)
+        assert "~/.epimemer/config.toml" in message
+        assert "EPIMEMER_BACKUP_DESTINATION" in message
+
+
+class TestTheLogFile:
+    """One line in the user's file gives every project its own log."""
+
+    def test_the_placeholder_becomes_the_graph_the_server_opens(self, here, user_file):
+        user_file.write_text('log_file = "/tmp/epimemer-{graph}.log"\n')
+        _write(here, 'storage_backend = "sqlite"\ngraph = "tactics"\n')
+
+        assert resolve_log_file(load_config()) == "/tmp/epimemer-tactics.log"
+
+    @pytest.mark.parametrize(
+        ("settings", "opened"),
+        [
+            ({"storage_backend": "surrealdb", "surrealdb_database": "notes"}, "notes"),
+            ({"storage_backend": "sqlite", "surrealdb_database": "notes"}, "default"),
+            ({"storage_backend": "surrealdb", "graph": "tactics"}, "tactics"),
+        ],
+    )
+    def test_with_no_graph_named_it_is_the_one_the_backend_falls_back_to(self, settings, opened):
+        config = ServerConfig(log_file="/tmp/{graph}.log", **settings)
+
+        assert resolve_log_file(config) == f"/tmp/{opened}.log"
+
+    def test_a_graph_name_the_backend_would_refuse_shapes_no_path(self):
+        config = ServerConfig(log_file="/tmp/{graph}.log", graph="../../etc/passwd")
+
+        assert resolve_log_file(config) == "/tmp/{graph}.log"
+
+    def test_a_leading_tilde_is_the_users_home(self, monkeypatch):
+        monkeypatch.setenv("HOME", "/home/somebody")
+        config = ServerConfig(log_file="~/logs/{graph}.log", graph="tactics")
+
+        assert resolve_log_file(config) == "/home/somebody/logs/tactics.log"
+
+    def test_no_log_file_stays_none(self):
+        assert resolve_log_file(ServerConfig()) is None
+
+
+class TestTheBackupDestination:
+    def test_a_leading_tilde_is_the_users_home(self, monkeypatch):
+        monkeypatch.setenv("HOME", "/home/somebody")
+        config = ServerConfig(backup_destination="~/.epimemer-backups/")
+
+        assert resolve_backup_destination(config) == "/home/somebody/.epimemer-backups/"
+
+    def test_a_bucket_is_left_as_it_is(self):
+        config = ServerConfig(backup_destination="s3://bucket/epimemer")
+
+        assert resolve_backup_destination(config) == "s3://bucket/epimemer"
+
+    def test_none_configured_stays_none(self):
+        assert resolve_backup_destination(ServerConfig()) is None
+
+
+async def test_a_server_started_by_the_suite_reads_no_file_of_the_developers(started_deps):
+    """Both files it read are the empty ones the suite names.
+
+    The developer's own may name a real graph and a real backup directory.
+    """
+    config = started_deps["config"]
+
+    assert Path(config.settings_file).read_text() == ""
+    assert Path(config.user_settings_file).read_text() == ""
 
 
 class TestTheCommandLineReadsIt:

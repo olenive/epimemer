@@ -18,8 +18,11 @@ async def started_deps(monkeypatch, tmp_path) -> AsyncIterator[dict]:
     `epimemer` logger is given back afterwards, because `setup_logging` swaps
     its handlers for one writing into `tmp_path`.
     """
+    # The two that name the settings files stay: they point at empty files,
+    # and without them the developer's own would be read.
     for name in [key for key in os.environ if key.startswith("EPIMEMER_")]:
-        monkeypatch.delenv(name, raising=False)
+        if not name.endswith("_CONFIG"):
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("EPIMEMER_LOG_FILE", str(tmp_path / "epimemer.log"))
     monkeypatch.setenv("EPIMEMER_STORAGE_BACKEND", "memory")
     monkeypatch.setenv("EPIMEMER_EMBEDDING_PROVIDER", "mock")

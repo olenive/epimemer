@@ -684,15 +684,19 @@ def hub_sessions(host: str, port: int, timeout: float = 1.0) -> list | None:
     return _get_json(f"http://{host}:{port}/api/sessions", timeout)
 
 
-def _spawn_detached_hub(host: str, port: int) -> None:
-    """Launch a hub in a new session so it outlives this MCP process."""
+def _spawn_detached_hub(host: str, port: int, log_file: str | None, log_level: str) -> None:
+    """Launch a hub in a new session so it outlives this MCP process.
+
+    The hub reads its settings from the environment alone, so what the server
+    read from a settings file is handed over there.
+    """
     import subprocess
 
     env = dict(os.environ)
     env["EPIMEMER_VIZ_HOST"] = host
     env["EPIMEMER_VIZ_PORT"] = str(port)
+    env["EPIMEMER_LOG_LEVEL"] = log_level
 
-    log_file = env.get("EPIMEMER_LOG_FILE")
     out = open(log_file, "a") if log_file else subprocess.DEVNULL  # noqa: SIM115
     try:
         subprocess.Popen(
@@ -709,7 +713,13 @@ def _spawn_detached_hub(host: str, port: int) -> None:
 
 
 async def ensure_hub_running(
-    host: str, port: int, *, autospawn: bool = True, wait: float = 3.0
+    host: str,
+    port: int,
+    *,
+    autospawn: bool = True,
+    wait: float = 3.0,
+    log_file: str | None = None,
+    log_level: str = "INFO",
 ) -> bool:
     """Return True if a hub is reachable, auto-spawning a detached one if not.
 
@@ -721,7 +731,7 @@ async def ensure_hub_running(
         return True
     if not autospawn:
         return False
-    _spawn_detached_hub(host, port)
+    _spawn_detached_hub(host, port, log_file, log_level)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         await asyncio.sleep(0.15)

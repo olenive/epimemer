@@ -9356,8 +9356,9 @@ async def backup_graph(
             "graph": graph,
             "reason": (
                 "No backup destination is configured, so there is nowhere to "
-                "write this graph. Ask the user to set EPIMEMER_BACKUP_DESTINATION "
-                "to a folder or a cloud URL and restart the server. Do not invent "
+                "write this graph. Ask the user to set EPIMEMER_BACKUP_DESTINATION, "
+                "or `backup_destination` in ~/.epimemer/config.toml, to a folder or "
+                "a cloud URL and restart the server. Do not invent "
                 "a path: `epimemer graphs export` is how a user writes a bundle "
                 "somewhere of their choosing."
             ),

@@ -37,7 +37,13 @@ def _child_env(log_file, **overrides) -> dict[str, str]:
     one. The rest of the environment is inherited: the child needs the same
     interpreter, path and virtualenv as the test that spawned it.
     """
-    env = {key: value for key, value in os.environ.items() if not key.startswith("EPIMEMER_")}
+    # The two that name the settings files stay: they point at empty files,
+    # and without them the developer's own would be read.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("EPIMEMER_") or key.endswith("_CONFIG")
+    }
     env |= {
         "EPIMEMER_STORAGE_BACKEND": "memory",
         "EPIMEMER_EMBEDDING_PROVIDER": "mock",

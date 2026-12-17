@@ -38,8 +38,10 @@ warning as they happen.
 
 ### Configuration
 
-Configuration is environment variables, and an optional `epimemer.toml` for
-where the graph lives, both documented in one place: the
+Configuration is environment variables and two optional settings files: a
+project's `epimemer.toml` for where its graph lives, and your own
+`~/.epimemer/config.toml` for what every project shares. All three are
+documented in one place: the
 [README's configuration table](README.md#configuration). For a persistent
 setup you will usually set `EPIMEMER_STORAGE_BACKEND` and `EPIMEMER_GRAPH`,
 plus `EPIMEMER_SURREALDB_URL` for a SurrealDB server, `EPIMEMER_SQLITE_DIR`

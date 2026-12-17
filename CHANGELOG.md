@@ -4,6 +4,28 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.5] — 2026-12-17
+
+### Added
+
+- A settings file of your own. `~/.epimemer/config.toml` holds what is the
+  same in every project, such as the backup destination, how many backups to
+  keep and the log file, so a registration no longer repeats them. It takes
+  any setting except `surrealdb_user`, `surrealdb_pass` and `postgres_dsn`,
+  which stay in the environment. A variable wins over a project's
+  `epimemer.toml`, which wins over this file. `EPIMEMER_USER_CONFIG` names a
+  file elsewhere.
+- `{graph}` in the log file's path stands for the graph the server opens, so
+  one setting gives each project its own log.
+
+### Changed
+
+- A leading `~` in the log file's path or the backup destination is your home
+  directory. Either was taken literally when it reached the server without
+  passing through a shell.
+- A settings file holding a value of the wrong kind, a misspelt storage
+  backend included, is refused in plain words that name the key.
+
 ## [0.5.4] — 2026-12-16
 
 ### Changed

@@ -48,8 +48,11 @@ def server_env(monkeypatch, tmp_path):
     SurrealDB cannot make these tests open one. What comes back is the log
     file's path, for a test to read.
     """
+    # The two that name the settings files stay: they point at empty files,
+    # and without them the developer's own would be read.
     for name in [key for key in os.environ if key.startswith("EPIMEMER_")]:
-        monkeypatch.delenv(name, raising=False)
+        if not name.endswith("_CONFIG"):
+            monkeypatch.delenv(name, raising=False)
     log_file = tmp_path / "epimemer.log"
     monkeypatch.setenv("EPIMEMER_LOG_FILE", str(log_file))
     monkeypatch.setenv("EPIMEMER_STORAGE_BACKEND", "memory")
@@ -101,6 +104,25 @@ async def test_a_successful_start_logs_the_version_and_backends(
     assert version in message
     assert "memory" in message
     assert "mock" in message
+
+
+async def test_the_log_file_can_come_from_the_users_settings_file(
+    monkeypatch, isolated_logging, server_env, tmp_path
+):
+    """One line there gives each graph its own log, and the log names the file."""
+    user_file = tmp_path / "config.toml"
+    user_file.write_text(f'log_file = "{tmp_path}/epimemer-{{graph}}.log"\n')
+    monkeypatch.setenv("EPIMEMER_USER_CONFIG", str(user_file))
+    monkeypatch.delenv("EPIMEMER_LOG_FILE")
+    monkeypatch.setenv("EPIMEMER_GRAPH", "tactics")
+    monkeypatch.setenv("EPIMEMER_EMBEDDING_PROVIDER", "mock")
+
+    async with app_lifespan(mcp):
+        pass
+
+    written = (tmp_path / "epimemer-tactics.log").read_text()
+    assert f"Settings read from {user_file}" in written
+    assert "started" in written
 
 
 async def test_a_graph_a_newer_epimemer_wrote_is_refused_in_plain_words(

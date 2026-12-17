@@ -31,6 +31,8 @@ from epimemer.mcp.config import (
     deferral_defaults,
     load_config,
     merge_defaults,
+    resolve_backup_destination,
+    resolve_log_file,
 )
 from epimemer.mcp.retrieval_records import (
     RetrievalRecord,
@@ -174,14 +176,16 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[dict]:
     else, so the reason has to reach the log file before the process goes.
     """
     config = load_config()
-    setup_logging(config.log_level, config.log_file)
+    log_file = resolve_log_file(config)
+    setup_logging(config.log_level, log_file)
     # Named, not `__name__`. A client launches this module as
     # `python -m epimemer.mcp.server`, which makes `__name__` equal to
     # "__main__", and a logger by that name is no descendant of "epimemer": it
     # would miss the handler `setup_logging` just attached and go nowhere.
     logger = logging.getLogger("epimemer.mcp.server")
-    if config.settings_file:
-        logger.info("Settings read from %s", config.settings_file)
+    for settings_file in (config.user_settings_file, config.settings_file):
+        if settings_file:
+            logger.info("Settings read from %s", settings_file)
 
     try:
         storage = create_storage(config)
@@ -239,7 +243,11 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[dict]:
             ingest_url = f"ws://{config.viz_host}:{config.viz_port}/ingest"
 
             reachable = await ensure_hub_running(
-                config.viz_host, config.viz_port, autospawn=config.viz_autospawn
+                config.viz_host,
+                config.viz_port,
+                autospawn=config.viz_autospawn,
+                log_file=log_file,
+                log_level=config.log_level,
             )
             if not reachable:
                 logger.warning(
@@ -4511,7 +4519,7 @@ async def epimemer_backup_graph(
         "epimemer.backup_graph",
         lambda: tools.backup_graph(
             storage=deps["storage"],
-            destination=deps["config"].backup_destination,
+            destination=resolve_backup_destination(deps["config"]),
             backup_keep=deps["config"].backup_keep,
             embedding_provider=deps["config"].embedding_provider,
             embedding_model_id=deps["config"].embedding_model_id,

@@ -1,7 +1,8 @@
 """Server configuration and provider factory functions.
 
-ServerConfig reads from environment variables (EPIMEMER_ prefix), and from a
-settings file for the few settings that say where a graph lives.
+ServerConfig reads from environment variables (EPIMEMER_ prefix) and from two
+settings files: the user's own, for any setting but credentials, and a
+project's, for the few settings that say where a graph lives.
 Factory functions create storage and embedding providers based on the config.
 """
 
@@ -9,9 +10,10 @@ import os
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from types import UnionType
+from typing import Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, TypeAdapter, ValidationError, field_validator, model_validator
 
 from epimemer.core.advisories import WarningPolicy
 from epimemer.embeddings.protocol import EmbeddingProvider
@@ -24,6 +26,7 @@ from epimemer.storage.protocol import (
     DeferralSettings,
     MergeSettings,
     StorageBackend,
+    validate_graph_name,
 )
 
 # Recording retrieval is on by default. Defined here rather than inline on the
@@ -69,9 +72,12 @@ class ServerConfig(BaseModel):
     # about them. Empty by default and refused when the backend is selected,
     # because a server's database has no local place to default to.
     postgres_dsn: str = ""
-    # The settings file this configuration was read from, empty when there
-    # was none. Carried so the server's log and a refusal can name it.
+    # The project's settings file this configuration was read from, empty
+    # when there was none. Carried so the server's log and a refusal can name
+    # it.
     settings_file: str = ""
+    # The user's own settings file, on the same terms.
+    user_settings_file: str = ""
 
     embedding_provider: Literal["sentence-transformers", "mock"] = "sentence-transformers"
     embedding_model_id: str = "all-MiniLM-L6-v2"
@@ -175,6 +181,9 @@ class ServerConfig(BaseModel):
     warning_policy: WarningPolicy = WarningPolicy()
 
     log_level: str = "INFO"
+    # `{graph}` in the path stands for the graph the server opens, so one line
+    # in the user's settings file gives every project its own log. Read it
+    # through `resolve_log_file`.
     log_file: str | None = None
 
     viz_enabled: bool = True
@@ -311,11 +320,29 @@ ENV_VARIABLES = {
 
 SETTINGS_FILE_NAME = "epimemer.toml"
 
-# What a settings file may name: where the graph lives, and nothing else. The
-# file is found in whatever directory a command starts in, which may be one
-# somebody else wrote, so credentials, approved judges and policy stay in the
-# environment, where only the person running the server can put them.
-FILE_SETTINGS = ("storage_backend", "surrealdb_url", "surrealdb_namespace", "sqlite_dir", "graph")
+# The user's own settings file, under their home directory.
+USER_SETTINGS_FILE = ".epimemer/config.toml"
+
+# What a project's settings file may name: where the graph lives, and nothing
+# else. The file is found in whatever directory a command starts in, which may
+# be one somebody else wrote, so credentials, approved judges and policy stay
+# where only the person running the server can put them.
+PROJECT_FILE_SETTINGS = (
+    "storage_backend",
+    "surrealdb_url",
+    "surrealdb_namespace",
+    "sqlite_dir",
+    "graph",
+)
+
+# Read from the environment alone. A settings file gets copied, synced and
+# pasted into a question, and a password should be in none of those.
+ENVIRONMENT_ONLY = ("surrealdb_user", "surrealdb_pass", "postgres_dsn")
+
+# What the user's own settings file may name: everything else. Only the user
+# writes under their home directory, so what a project's file is refused is
+# safe here.
+USER_FILE_SETTINGS = tuple(name for name in ENV_VARIABLES if name not in ENVIRONMENT_ONLY)
 
 
 class ConfigFileError(ValueError):
@@ -323,8 +350,8 @@ class ConfigFileError(ValueError):
 
 
 def settings_file_path(environ: Mapping[str, str], directory: Path) -> Path | None:
-    """The settings file to read: the one `EPIMEMER_CONFIG` names, else
-    `epimemer.toml` in `directory`, else none.
+    """The project's settings file to read: the one `EPIMEMER_CONFIG` names,
+    else `epimemer.toml` in `directory`, else none.
 
     A named file that is missing is refused. A server that quietly fell back
     to its defaults would open the in-memory store and look like it worked.
@@ -339,11 +366,58 @@ def settings_file_path(environ: Mapping[str, str], directory: Path) -> Path | No
     return path if path.is_file() else None
 
 
-def read_settings_file(path: Path) -> dict[str, str]:
+def user_settings_file_path(environ: Mapping[str, str], home: Path) -> Path | None:
+    """The user's settings file to read: the one `EPIMEMER_USER_CONFIG` names,
+    else `.epimemer/config.toml` under `home`, else none.
+
+    A named file that is missing is refused, as a project's is.
+    """
+    named = environ.get("EPIMEMER_USER_CONFIG")
+    if named:
+        path = Path(named).expanduser()
+        if not path.is_file():
+            raise ConfigFileError(f"EPIMEMER_USER_CONFIG names {named!r}, which is not a file.")
+        return path
+    path = home / USER_SETTINGS_FILE
+    return path if path.is_file() else None
+
+
+def _expected(annotation) -> str:
+    """What a value of this type looks like in a settings file, in words."""
+    origin = get_origin(annotation)
+    present = [part for part in get_args(annotation) if part is not type(None)]
+    if origin is Literal:
+        return "one of " + ", ".join(f'"{choice}"' for choice in present)
+    if origin in (Union, UnionType):
+        return _expected(present[0])
+    if origin is list:
+        return "a list of names in quotes"
+    return {
+        str: "text in quotes",
+        bool: "true or false",
+        int: "a whole number",
+        float: "a number",
+    }[annotation]
+
+
+def _fits(annotation, value) -> bool:
+    """Whether a value from a settings file can be this setting."""
+    # A list setting also reads one comma-separated string, as its variable does.
+    if get_origin(annotation) is list and isinstance(value, str):
+        return True
+    try:
+        TypeAdapter(annotation).validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def read_settings_file(path: Path, allowed: tuple[str, ...]) -> dict:
     """The settings `path` names, refused whole if any line of it is wrong.
 
-    The message names keys and never values: a password put here by mistake
-    should not travel on into a log.
+    `allowed` is what this file may name: `PROJECT_FILE_SETTINGS` or
+    `USER_FILE_SETTINGS`. The message names keys and never values: a password
+    put here by mistake should not travel on into a log.
     """
     try:
         data = tomllib.loads(path.read_text())
@@ -351,9 +425,15 @@ def read_settings_file(path: Path) -> dict[str, str]:
         raise ConfigFileError(f"{path} could not be read: {unreadable}") from unreadable
     problems = []
     for key, value in data.items():
-        if key in FILE_SETTINGS:
-            if not isinstance(value, str):
-                problems.append(f"`{key}` must be text in quotes")
+        if key in allowed:
+            annotation = ServerConfig.model_fields[key].annotation
+            if not _fits(annotation, value):
+                problems.append(f"`{key}` must be {_expected(annotation)}")
+        elif key in USER_FILE_SETTINGS:
+            problems.append(
+                f"`{key}` is not read from a project's settings file; set it in "
+                f"~/{USER_SETTINGS_FILE}, or set {ENV_VARIABLES[key]} in the environment"
+            )
         elif key in ENV_VARIABLES:
             problems.append(
                 f"`{key}` is not read from a settings file; set {ENV_VARIABLES[key]} "
@@ -362,23 +442,31 @@ def read_settings_file(path: Path) -> dict[str, str]:
         else:
             problems.append(f"`{key}` is not a setting")
     if problems:
-        raise ConfigFileError(
-            f"{path} cannot be used: {'; '.join(problems)}. A settings file says "
-            f"where the graph lives, with these keys: {', '.join(FILE_SETTINGS)}."
+        holds = (
+            f"A project's settings file says where the graph lives, with these "
+            f"keys: {', '.join(PROJECT_FILE_SETTINGS)}."
+            if allowed == PROJECT_FILE_SETTINGS
+            else "The user's settings file holds any setting except credentials."
         )
+        raise ConfigFileError(f"{path} cannot be used: {'; '.join(problems)}. {holds}")
     return data
 
 
 def load_config() -> ServerConfig:
-    """Load server config from the settings file and EPIMEMER_ environment
-    variables. A variable wins over the file.
+    """Load server config from the two settings files and EPIMEMER_
+    environment variables.
 
-    Read once, when the process starts, and passed on as a value.
+    A variable wins over the project's file, which wins over the user's. Read
+    once, when the process starts, and passed on as a value.
     """
     overrides: dict = {}
+    user_file = user_settings_file_path(os.environ, Path.home())
+    if user_file is not None:
+        overrides.update(read_settings_file(user_file, USER_FILE_SETTINGS))
+        overrides["user_settings_file"] = str(user_file)
     settings_file = settings_file_path(os.environ, Path.cwd())
     if settings_file is not None:
-        overrides.update(read_settings_file(settings_file))
+        overrides.update(read_settings_file(settings_file, PROJECT_FILE_SETTINGS))
         overrides["settings_file"] = str(settings_file)
 
     for field_name, env_var in ENV_VARIABLES.items():
@@ -400,6 +488,53 @@ def load_config() -> ServerConfig:
     return ServerConfig(**overrides)
 
 
+def opening_graph(config: ServerConfig) -> str:
+    """The graph a server started with this configuration opens.
+
+    `EPIMEMER_GRAPH` first, then `EPIMEMER_SURREALDB_DATABASE` on SurrealDB,
+    then `default`. An empty graph means unset, never a graph named "". The
+    default is deliberately a name nobody would give a real graph, so a server
+    started without one lands somewhere visibly empty.
+    """
+    if config.graph != "":
+        return config.graph
+    return config.surrealdb_database if config.storage_backend == "surrealdb" else "default"
+
+
+def resolve_log_file(config: ServerConfig) -> str | None:
+    """Where this server logs, or None for no file.
+
+    `{graph}` becomes the graph the server opens and a leading `~` the user's
+    home, since a settings file has no shell to expand either. A graph name
+    the backend would refuse is left unreplaced: it must not shape a path, and
+    the refusal that follows then has a log to land in.
+    """
+    if not config.log_file:
+        return None
+    path = config.log_file
+    graph = opening_graph(config)
+    try:
+        validate_graph_name(graph)
+    except ValueError:
+        pass
+    else:
+        path = path.replace("{graph}", graph)
+    return os.path.expanduser(path)
+
+
+def resolve_backup_destination(config: ServerConfig) -> str | None:
+    """Where `backup_graph` writes, with a leading `~` expanded.
+
+    A destination set in a settings file, or in a client's JSON, passes
+    through no shell, and unexpanded it would name a directory called `~`
+    under the working directory. A URL never starts with one, so it is
+    returned as it is.
+    """
+    if not config.backup_destination:
+        return None
+    return os.path.expanduser(config.backup_destination)
+
+
 def create_storage(config: ServerConfig) -> StorageBackend:
     """Create a storage backend from config, landing on the configured graph.
 
@@ -412,23 +547,17 @@ def create_storage(config: ServerConfig) -> StorageBackend:
     if config.storage_backend == "surrealdb":
         from epimemer.storage.surrealdb_adapter import SurrealDBStorage
 
-        # EPIMEMER_GRAPH first, then EPIMEMER_SURREALDB_DATABASE. Empty means
-        # unset rather than a graph named "".
-        database = config.graph if config.graph != "" else config.surrealdb_database
         return SurrealDBStorage(
             url=config.surrealdb_url,
             user=config.surrealdb_user,
             password=config.surrealdb_pass,
             namespace=config.surrealdb_namespace,
-            database=database,
+            database=opening_graph(config),
         )
     elif config.storage_backend == "sqlite":
         from epimemer.storage.sqlite_adapter import SQLiteStorage
 
-        # The same deliberately empty default as SurrealDB's: a server started
-        # without `EPIMEMER_GRAPH` lands somewhere visibly empty.
-        database = config.graph if config.graph != "" else "default"
-        return SQLiteStorage(config.sqlite_dir, database=database)
+        return SQLiteStorage(config.sqlite_dir, database=opening_graph(config))
     elif config.storage_backend == "postgres":
         if not config.postgres_dsn:
             raise RuntimeError(
@@ -448,16 +577,11 @@ def create_storage(config: ServerConfig) -> StorageBackend:
                 "EPIMEMER_STORAGE_BACKEND to another backend."
             ) from missing
 
-        # The same deliberately empty default as the other persistent backends.
-        database = config.graph if config.graph != "" else "default"
-        return PostgresStorage(config.postgres_dsn, database=database)
+        return PostgresStorage(config.postgres_dsn, database=opening_graph(config))
     else:
         from epimemer.storage.memory import InMemoryStorage
 
-        # The same deliberately empty default as the other backends: a server
-        # started without `EPIMEMER_GRAPH` lands somewhere visibly empty.
-        database = config.graph if config.graph != "" else "default"
-        return InMemoryStorage(database=database)
+        return InMemoryStorage(database=opening_graph(config))
 
 
 def create_embedding_provider(config: ServerConfig) -> EmbeddingProvider:
