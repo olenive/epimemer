@@ -163,6 +163,46 @@ def test_reflect_is_timed_unless_skipped():
     assert '"operation": "reflect"' in full.stdout
 
 
+async def test_reflect_bundle_times_only_the_exported_graph(tmp_path, monkeypatch):
+    from epimemer.core.types import Topic
+    from epimemer.mcp.tools import REFLECT_PHASES
+    from epimemer.pipelines.transfer import export_graph, write_bundle
+    from epimemer.storage.memory import InMemoryStorage
+
+    storage = InMemoryStorage()
+    await storage.store_node(Topic(content="Private subject"))
+    bundle = await export_graph(
+        storage, embedding_provider="mock", embedding_model_id="bench-embed"
+    )
+    path = tmp_path / "example.epimemer.tar.gz"
+    write_bundle(bundle, path)
+    original = path.read_bytes()
+    monkeypatch.setenv("EPIMEMER_BENCH_URL", "invalid://unused")
+
+    run = _run("--reflect-bundle", str(path))
+
+    assert run.returncode == 0, run.stderr
+    record = json.loads(run.stdout)
+    assert record["operation"] == "reflect_phases"
+    assert record["backend"] == "sqlite"
+    assert record["corpus"] == "bundle"
+    assert record["embeddings"] == "mock-384"
+    assert record["changed_model"] is False
+    assert record["nodes_actual"] == 1
+    assert record["edges"] == 0
+    assert record["watched_ms"] > 0
+    assert set(record["phases"]) == set(REFLECT_PHASES)
+    assert "Private subject" not in run.stdout + run.stderr
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("flag", ["--quick", "--skip-reflect", "--url=invalid://unused"])
+def test_reflect_bundle_refuses_conflicting_options(flag):
+    run = _run("--reflect-bundle", "unused", flag)
+    assert run.returncode == 2
+    assert "--reflect-bundle cannot be used" in run.stderr
+
+
 def test_progress_stays_off_stdout():
     """`bench.py > run.jsonl` has to yield parseable JSON lines and nothing else."""
     result = _run("--quick", "--n", "10")

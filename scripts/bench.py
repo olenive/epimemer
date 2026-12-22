@@ -90,6 +90,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -124,7 +125,9 @@ from epimemer.pipelines.reflection.contradiction_detection import detect_contrad
 from epimemer.pipelines.reflection.pair_scoring import similar_pairs
 from epimemer.pipelines.reflection.review import review_labels_for
 from epimemer.pipelines.reflection.soundness import find_unsound_inferences
+from epimemer.pipelines.transfer import import_graph, read_bundle
 from epimemer.storage.memory import InMemoryStorage
+from epimemer.storage.sqlite_adapter import SQLiteStorage
 from epimemer.storage.surrealdb_adapter import SurrealDBStorage
 from epimemer.visualization.event_bus import InProcessEventBus
 from epimemer.visualization.events import TransitionCompleted
@@ -735,6 +738,45 @@ async def _open_storage(backend: str, url: str | None, namespace: str, database:
     return storage
 
 
+def _provider(real_embeddings: bool):
+    if real_embeddings:
+        from epimemer.embeddings.sentence_transformers import SentenceTransformersProvider
+
+        return SentenceTransformersProvider()
+    return MockEmbeddingProvider(model_id="bench-embed", dimension=384)
+
+
+async def _reflect_bundle(path: str, *, real_embeddings: bool) -> None:
+    """Time one reflect after import and re-embedding have finished."""
+    bundle = read_bundle(path)
+    provider = _provider(real_embeddings)
+    with TemporaryDirectory() as directory:
+        storage = SQLiteStorage(directory)
+        await storage.connect()
+        try:
+            report = await import_graph(bundle, storage, provider, graph="scratch")
+            await storage.switch_database(report.graph)
+            # Use active nodes, as in the seeded run. A bundle also carries retired nodes.
+            nodes = await storage.count_nodes_by_type()
+            edges = await storage.count_edges_by_type()
+            _emit(
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "operation": "reflect_phases",
+                    "backend": "sqlite",
+                    "corpus": "bundle",
+                    "embeddings": "real" if real_embeddings else "mock-384",
+                    "model_id": provider.model_id,
+                    "changed_model": report.reembedded_with_a_different_model,
+                    "nodes_actual": sum(nodes.values()),
+                    "edges": sum(edges.values()),
+                    **await _reflect_phases(storage, provider),
+                }
+            )
+        finally:
+            await storage.close()
+
+
 async def _run_one(
     *,
     backend: str,
@@ -762,12 +804,7 @@ async def _run_one(
     docs = max(1, round(nodes / (segments * _nodes_per_segment(facts_per_segment))))
     database = f"bench_{nodes}_{int(time.time())}"
 
-    if real_embeddings:
-        from epimemer.embeddings.sentence_transformers import SentenceTransformersProvider
-
-        provider = SentenceTransformersProvider()
-    else:
-        provider = MockEmbeddingProvider(model_id="bench-embed", dimension=384)
+    provider = _provider(real_embeddings)
 
     config = ServerConfig(embedding_provider="mock", segmentation_strategy="paragraph")
     storage = await _open_storage(backend, url, namespace, database)
@@ -993,6 +1030,11 @@ def main() -> None:
             "reads are round-trips."
         ),
     )
+    parser.add_argument(
+        "--reflect-bundle",
+        metavar="PATH",
+        help="Import a graph bundle into temporary SQLite storage and time one reflect by phase.",
+    )
     parser.add_argument("--real-embeddings", action="store_true", help="use sentence-transformers")
     parser.add_argument(
         "--namespace",
@@ -1083,6 +1125,12 @@ def main() -> None:
         "--keep", action="store_true", help="keep the SurrealDB databases this run creates"
     )
     args = parser.parse_args()
+
+    if args.reflect_bundle is not None:
+        if args.url or args.quick or args.skip_reflect:
+            parser.error("--reflect-bundle cannot be used with --url, --quick or --skip-reflect")
+        asyncio.run(_reflect_bundle(args.reflect_bundle, real_embeddings=args.real_embeddings))
+        return
 
     if args.url is None:
         args.url = os.environ.get("EPIMEMER_BENCH_URL") or None

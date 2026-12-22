@@ -14,9 +14,8 @@ with unchanged controls is trustworthy and a cross-run comparison is not.
 
 - **Embeddings are mocked** (`mock-384`, genuinely 384-wide) unless a row says
   otherwise. Model inference is a constant per text that would dominate and
-  hide the graph costs this exists to expose. Every ingest number here is
-  therefore a floor: ingest is **7.8× slower** under `all-MiniLM-L6-v2`, and
-  nothing after write time moves.
+  hide the graph costs this exists to expose. In the 2,400-node test below,
+  ingest took **7.8× longer** with `all-MiniLM-L6-v2`.
 - **Survival rates depend on the corpus and the text length, and every row
   says which.** The mock builds vectors from hash bytes, so under it every
   pair sits near 0.75 cosine and almost nothing clears the 0.80 bar at 384
@@ -25,7 +24,7 @@ with unchanged controls is trustworthy and a cross-run comparison is not.
   clearing 0.80 at 4 words, through 1.11% at 8 (fact length, what `reflect`
   scores), to 74.9% at a paragraph. A survival rate is meaningless without
   the text length it was measured at.
-- **Node counts are exact**: 4 nodes per segment, 5 segments per document.
+- The seeded runs use four nodes per segment and five segments per document.
 - **All network numbers are loopback.** A remote SurrealDB is worse by the RTT
   difference times the round-trip count.
 - **Absolute SurrealDB figures are soft.** They move with whatever else the
@@ -61,10 +60,13 @@ to rank the operations and not enough to trust a third digit.
 |---|---|---|---|
 | `search` | ~1.5M | ~2.9M | 0.99 / 0.67 |
 | `list_sources` | ~870,000 | ~230,000 | 1.13 / 1.00 |
-| **`reflect`** | **~320,000** | **~26,000** | 0.99 / 1.40 |
+| **`reflect`** | **~320,000** | **unknown** | 0.99 / 1.40 |
 | ingest | not reachable | not reachable | flat |
 
-`reflect` is the first to go and SurrealDB is the limiting backend.
+On 21 December 2026, `reflect` timed out after 30 seconds on every attempt
+on a SurrealDB graph with 3,304 nodes and 23,017 edges. The templated graph
+with mock embeddings took about two seconds at 4,000 nodes. These runs give
+no reliable node count at which a real graph will reach the limit.
 
 **Fit over at least three sizes spanning 4×, or report the measurements
 without a crossing.** A two-point fit reads fixed setup cost as curvature,
@@ -108,7 +110,8 @@ linear; on SurrealDB it is close to flat.
 **In-memory endpoint indexes cost about 102 bytes per edge** (3.2 MiB at
 32,500 edges), roughly what the `edges` dict's own table and keys cost.
 
-**`reflect` is the limiting operation, and it is bound by bytes.** In-memory
+**In the templated run, `reflect` spent most of its time moving data on
+SurrealDB.** In-memory
 it is arithmetic: both pair phases compare every pair, which is genuine work
 rather than redundancy, done as block-wise matrix products, and batching the
 storage reads buys nothing there (1.03 to 1.10×, noise). On SurrealDB it is
@@ -119,12 +122,11 @@ At 4,000 nodes `reflect` is 2,032 ms, of which 1,840 ms is inside 87 queries,
 `get_embeddings_for_items` calls that fetch every fact and topic vector,
 430 ms of edges, 349 ms of nodes. Pairwise comparison needs the vectors, 384
 floats each, so reducing this means moving the comparison to the server or
-keeping vectors across calls, neither worth doing while the crossing sits at
-about 26,000 nodes.
+keeping vectors across calls.
 
 Several phases issue the same untyped scan of the active nodes, one batched
-call each, so the payload multiplies while the round-trip count stays flat;
-it does not bind the crossing. A memo for it is safe only because `reflect`
+call each, so the payload multiplies while the round-trip count stays flat.
+A memo for it is safe only because `reflect`
 writes nothing (`TestReflectWritesNothing`), must be lazy so each fetch stays
 attributed to the phase that first needs it, and belongs on the storage
 handle.
@@ -327,8 +329,8 @@ a planted corpus holds fewer distinct claims. Survivors are truncated to
 | `mock-384` | 0.52 s | |
 | `all-MiniLM-L6-v2` | 4.06 s | **7.8×** |
 
-Every ingest figure above is a floor by roughly a factor of eight, and every
-`reflect` and `search` figure is unaffected: the model is paid at write time.
+The table measures ingest. `search` embeds the query, and `reflect` can
+embed topic material during split detection. Each needs its own timing.
 
 Embedding on its own, texts per second, 12-word sentences:
 
@@ -341,6 +343,39 @@ Batching is worth 14× to 34×, all of it won by 32. The mock is flat, which
 makes it the right baseline.
 
 ### Where `reflect`'s time goes, and what a networked backend changes
+
+To time an existing graph, run
+`uv run --no-sync python scripts/bench.py --reflect-bundle PATH --real-embeddings`
+on an exported copy. The script imports it into a temporary SQLite directory
+and rebuilds the vectors before timing one `reflect`. The timings describe
+SQLite on this machine.
+
+On 21 December 2026, we timed an exported graph on SQLite with
+`all-MiniLM-L6-v2`. The export held 3,790 nodes, 3,298 of them active, and
+23,092 edges. `reflect` took 38.86 seconds. Split detection alone took 38.40
+seconds (98.8%). This run exceeded the 30-second limit on SQLite. The earlier
+SurrealDB timeout was on a slightly different version of the graph.
+
+| Phase | Time (ms) |
+|---|---:|
+| topic_consolidation | 9.35 |
+| split_detection | 38402.94 |
+| enrichment_scan | 1.14 |
+| contradiction_detection | 131.02 |
+| recurrence_detection | 0.21 |
+| soundness_check | 15.15 |
+| inference_merge_nomination | 15.65 |
+| similar_inference_nomination | 11.61 |
+| boundary_proposals | 29.93 |
+| pending_review | 168.04 |
+| archival_nomination | 45.71 |
+| relation_consolidation | 21.88 |
+| **Total including other work** | **38857.10** |
+
+In a separate run, choosing the two most distant vectors to start each split
+took 33.78 seconds for the two largest topics alone. Those topics had 1,222
+and 1,276 items. Embedding all 2,540 items across four topics took 2.54
+seconds. The whole call took 38.93 seconds.
 
 `--reflect-phases` runs a second, watched `reflect` and reports each phase's
 share. 2,400 nodes, templated, mock embeddings, recorded 2026-08-30, before
