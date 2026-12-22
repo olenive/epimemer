@@ -2383,7 +2383,10 @@ def retrieved_signal(value: ValueSignal, at: datetime) -> ValueSignal:
 
 
 async def _record_retrieval(
-    nodes: Sequence[EpistemicNode], storage: StorageBackend, enabled: bool
+    nodes: Sequence[EpistemicNode],
+    storage: StorageBackend,
+    enabled: bool,
+    pending: list[EpistemicNode] | None = None,
 ) -> None:
     """Stamp `retrieved_at` on every node search returned.
 
@@ -2403,9 +2406,12 @@ async def _record_retrieval(
     at = datetime.now(UTC)
     for node in nodes:
         node.value = retrieved_signal(node.value, at)
-        # No backend shares object identity with its callers, so the mutation
-        # above is local until it is written back.
-        await storage.store_node(node)
+        # MCP must measure the response with the stamp included before
+        # persisting it. Every backend returns detached nodes.
+        if pending is None:
+            await storage.store_node(node)
+        else:
+            pending.append(node)
 
 
 async def _date_contested_for(
@@ -2482,6 +2488,7 @@ async def search(
     timeline_id: str | None = None,
     include_corroboration: bool = False,
     record_retrieval: bool = DEFAULT_RECORD_RETRIEVAL,
+    pending_retrievals: list[EpistemicNode] | None = None,
     event_bus: InProcessEventBus | None = None,
 ) -> tuple[dict, ResponseMeta]:
     """Search the memory graph: embedding similarity and keyword matching, fused.
@@ -2616,10 +2623,6 @@ async def search(
 
     edges_data = [e.model_dump(mode="json") for e in edges]
 
-    # Reinforce before serializing, so the caller sees the signal the node now
-    # holds rather than the one it held a moment ago.
-    await _record_retrieval(nodes, storage, record_retrieval)
-
     # Build node dicts with metacontext labels, computed review labels, and —
     # for topics in a split hierarchy — their neighbours, so the caller can
     # drill rather than be handed the whole subtree.
@@ -2651,6 +2654,7 @@ async def search(
     )
     date_contested_by_node = await _date_contested_for([n.id for n in nodes], storage)
 
+    await _record_retrieval(nodes, storage, record_retrieval, pending_retrievals)
     nodes_data = []
     for node in nodes:
         node_dict = _node_for_read(node)
@@ -3141,10 +3145,18 @@ async def _found_nodes(
     return result, meta
 
 
-async def list_sources(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
+async def list_sources(
+    storage: StorageBackend,
+    *,
+    name_contains: str | None = None,
+    max_results: int | None = None,
+) -> tuple[dict, ResponseMeta]:
     """Distinct source/origin nodes with how many nodes reference each — the
     documents nodes are `sourced_from`, plus entities linked by attribution edges
     (e.g. published_by). Discovery before find_nodes."""
+    if max_results is not None and max_results < 1:
+        raise ValueError("max_results must be at least 1")
+    needle = (name_contains or "").casefold()
     node_ids = [node.id for node in await storage.query_nodes()]
     sourced_from = await storage.get_edges_for(
         node_ids, direction="from", edge_type=EdgeType.SOURCED_FROM
@@ -3160,14 +3172,19 @@ async def list_sources(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
                 counts[node_id] = counts.get(node_id, 0) + 1
 
     sources = []
+    result = {"sources": sources}
     for dst_id, count in sorted(counts.items(), key=lambda kv: -kv[1]):
         doc = await storage.get_document(dst_id)
         node = await storage.get_node(dst_id)
         name = (doc.source if doc and doc.source else None) or (node.content if node else dst_id)
+        if needle and needle not in name.casefold():
+            continue
+        if len(sources) == max_results:
+            result["truncated"] = True
+            break
         kind = "document" if doc else ("entity" if node else "unknown")
         sources.append({"id": dst_id, "name": name, "kind": kind, "node_count": count})
 
-    result = {"sources": sources}
     # Documents among these are not graph nodes and simply never match one in
     # the dashboard; the entity topics are, and are the reason this declares.
     meta = ResponseMeta(
@@ -3177,7 +3194,12 @@ async def list_sources(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
     return result, meta
 
 
-async def list_relations(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
+async def list_relations(
+    storage: StorageBackend,
+    *,
+    name_contains: str | None = None,
+    max_results: int | None = None,
+) -> tuple[dict, ResponseMeta]:
     """Distinct user-tier relationship labels (with kind, usage count and
     description) — discovery before coining a new label or consolidating
     synonyms via apply_reflection.
@@ -3194,9 +3216,14 @@ async def list_relations(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
     naming it, with the other label, the verdict, the reason, who judged, and
     when. Newest first, both rows of a disagreement included.
     """
+    if max_results is not None and max_results < 1:
+        raise ValueError("max_results must be at least 1")
+    needle = (name_contains or "").casefold()
 
     counts: dict[tuple[str, str], int] = {}
     for e in await related_edges_of_active_nodes(storage):
+        if needle and needle not in (e.label or "").casefold():
+            continue
         counts[(e.label or "", e.kind)] = counts.get((e.label or "", e.kind), 0) + 1
 
     # The vocabulary in one read rather than one per label, and the join is
@@ -3252,9 +3279,11 @@ async def list_relations(storage: StorageBackend) -> tuple[dict, ResponseMeta]:
             "description": described.get((label, kind), ""),
             "verdicts": verdicts_by_label.get(ids_by_name.get((label, kind), ""), []),
         }
-        for (label, kind), c in sorted(counts.items(), key=lambda kv: -kv[1])
+        for (label, kind), c in sorted(counts.items(), key=lambda kv: -kv[1])[:max_results]
     ]
     result = {"relations": relations}
+    if len(relations) < len(counts):
+        result["truncated"] = True
     meta = ResponseMeta(nodes_returned=len(relations))
     return result, meta
 

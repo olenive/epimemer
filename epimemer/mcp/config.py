@@ -13,7 +13,14 @@ from pathlib import Path
 from types import UnionType
 from typing import Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    PositiveInt,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from epimemer.core.advisories import WarningPolicy
 from epimemer.embeddings.protocol import EmbeddingProvider
@@ -129,6 +136,8 @@ class ServerConfig(BaseModel):
     backup_keep: int | None = None
 
     tool_timeout_seconds: float = 30.0
+    read_budget_chars: PositiveInt = 10_000
+    read_budget_window_seconds: PositiveInt = 3600
 
     # Agent ids the user admits to every graph this server opens
     # (REVIEW_MODE.md §2.3). This is the approval channel for clients
@@ -309,6 +318,8 @@ ENV_VARIABLES = {
     "record_retrieval": "EPIMEMER_RECORD_RETRIEVAL",
     "importance_step": "EPIMEMER_IMPORTANCE_STEP",
     "tool_timeout_seconds": "EPIMEMER_TOOL_TIMEOUT_SECONDS",
+    "read_budget_chars": "EPIMEMER_READ_BUDGET_CHARS",
+    "read_budget_window_seconds": "EPIMEMER_READ_BUDGET_WINDOW_SECONDS",
     "log_level": "EPIMEMER_LOG_LEVEL",
     "log_file": "EPIMEMER_LOG_FILE",
     "viz_enabled": "EPIMEMER_VIZ_ENABLED",

@@ -167,3 +167,36 @@ async def test_a_launched_server_that_cannot_start_writes_why(tmp_path):
     refusal = [entry for entry in _entries(log_file) if "failed to start" in entry["message"]]
     assert refusal and refusal[0]["level"] == "ERROR"
     assert "create_embedding_provider" in refusal[0]["traceback"]
+
+
+async def test_two_servers_sharing_a_log_have_separate_read_budgets(tmp_path):
+    log_file = tmp_path / "shared.log"
+    env = _child_env(
+        log_file, EPIMEMER_READ_BUDGET_CHARS="2500", EPIMEMER_READ_BUDGET_WINDOW_SECONDS="60"
+    )
+    args = {"expected_graph": "default"}
+    lengths = []
+    async with asyncio.timeout(STARTUP_TIMEOUT_SECONDS):
+        async with Client(_transport(env)) as first, Client(_transport(env)) as second:
+            for client in (first, second):
+                warned = False
+                for _ in range(20):
+                    call = await client.call_tool("list_sources", args)
+                    text = call.content[0].text
+                    lengths.append(len(text))
+                    result = json.loads(text)["result"]
+                    if "refused" in result:
+                        break
+                    if result.get("warnings"):
+                        assert result["warnings"][0]["kind"] == "read_budget"
+                        warned = True
+                assert warned and "refused" in result
+                allowed = await client.call_tool("reflect", args)
+                assert json.loads(allowed.content[0].text)["result"]["partial"] is False
+    reads = [
+        entry
+        for entry in _entries(log_file)
+        if entry.get("data", {}).get("tool_name") == "epimemer.list_sources"
+    ]
+    assert len({entry["process_id"] for entry in reads}) == 2
+    assert [entry["data"]["response_chars"] for entry in reads] == lengths

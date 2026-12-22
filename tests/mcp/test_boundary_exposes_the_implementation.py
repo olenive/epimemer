@@ -127,6 +127,7 @@ NOT_AGENT_SETTABLE: dict[tuple[str, str], str] = {
     "and a caller that could pass its own would be unmuting a graph that "
     "asked to be quiet",
     ("record_variant", "warning_policy"): "as merge_inferences",
+    ("search", "pending_retrievals"): "the server records only results that fit the read budget",
     ("store_decomposition", "warning_policy"): "as merge_inferences",
     (
         "search",

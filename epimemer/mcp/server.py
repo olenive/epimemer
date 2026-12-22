@@ -21,9 +21,9 @@ from fastmcp.server.elicitation import AcceptedElicitation
 
 from epimemer import client_state
 from epimemer.core.seat import Seat, seat_changes
-from epimemer.core.types import Agent, JudgeRef
+from epimemer.core.types import Agent, EpistemicNode, JudgeRef
 from epimemer.logging.structured import ToolInvocationLog, log_tool_call, setup_logging
-from epimemer.mcp import guidance, staleness, tools
+from epimemer.mcp import guidance, read_budget, staleness, tools
 from epimemer.mcp.config import (
     ServerConfig,
     create_embedding_provider,
@@ -143,13 +143,16 @@ def installed_version() -> str:
 
 
 def new_connection_state() -> dict:
-    """The judge state one client's connection holds, empty.
+    """The judge state and recent reads for one connection.
 
-    Three entries: `judge`, the binding a write without a token is credited to
+    The judge entries are `judge`, the binding a write without a token is credited to
     (the most recent claim, stored with its seat, or None); `judge_tokens`,
     every claim on the connection keyed by the token it handed back; and
     `judge_confirmed`, the agent id the user confirmed per graph, consulted
     only where the seat is not fully known (REVIEW_MODE.md §2.6).
+
+    All judges share the connection's completed `reads` and the space
+    reserved for replies still in progress.
 
     It lives on the lifespan because the server speaks stdio only, where one
     process serves one client, so the process's state is the connection's.
@@ -165,7 +168,13 @@ def new_connection_state() -> dict:
     clients would share one judge and one set of tokens.
     `tests/mcp/test_stdio_only.py` holds both entry points to stdio.
     """
-    return {"judge": None, "judge_tokens": {}, "judge_confirmed": {}}
+    return {
+        "judge": None,
+        "judge_tokens": {},
+        "judge_confirmed": {},
+        "reads": [],
+        "reserved_chars": 0,
+    }
 
 
 @asynccontextmanager
@@ -383,7 +392,7 @@ def _log(
     )
 
 
-def _error_response(error: str, latency_ms: float, warning: dict | None) -> str:
+def _error_response(result: dict, latency_ms: float, warning: dict | None) -> str:
     """Build a JSON error response, carrying the time the call took.
 
     The latency is required rather than defaulted: a failure's time is as much
@@ -392,7 +401,7 @@ def _error_response(error: str, latency_ms: float, warning: dict | None) -> str:
     for the same reason and goes in the response's `warnings`.
     """
     meta = ResponseMeta(latency_ms=latency_ms)
-    body = staleness.with_warning({"error": error}, warning)
+    body = staleness.with_warning(result, warning)
     return json.dumps({**body, "_meta": meta.model_dump()})
 
 
@@ -526,6 +535,7 @@ async def _run_with_timeout(
     waits_for_user: bool = False,
     expected_graph: str | None = None,
     on_timeout: Callable[[], Awaitable[str]] | None = None,
+    pending_retrievals: list[EpistemicNode] | None = None,
 ) -> str:
     """Run a tool coroutine with timeout, logging, and error handling.
 
@@ -566,8 +576,61 @@ async def _run_with_timeout(
     start = time.monotonic()
     _mark_client_records_used(deps["config"])
     stale = _stale_warning(deps)
-    summarise = output_summary_fn
+    summary = None
     deadline = None
+    limits = read_budget.ReadLimits(
+        chars=deps["config"].read_budget_chars,
+        window_seconds=deps["config"].read_budget_window_seconds,
+    )
+    state = deps["connection_state"]
+    charge = False
+    reservation = 0
+
+    def render(result: dict, build: Callable[[dict], str]) -> str | None:
+        nonlocal reservation
+        if not charge:
+            return build(result)
+        # Another read may have finished during the call. Take the latest
+        # count and update it without yielding, before publishing the reply.
+        text, state["reads"] = read_budget.read_response(
+            tool_name,
+            state["reads"],
+            result,
+            build,
+            limits,
+            now=time.monotonic(),
+            reserved=state["reserved_chars"],
+        )
+        if text is not None:
+            # Keep the space until delivery even if a stamp takes longer
+            # than the entire window. No lock is held across an await.
+            _, reservation = state["reads"].pop()
+            state["reserved_chars"] += reservation
+        return text
+
+    def settle(*, sent: bool) -> None:
+        nonlocal reservation
+        if reservation:
+            state["reserved_chars"] -= reservation
+            if sent:
+                state["reads"].append((time.monotonic(), reservation))
+            reservation = 0
+
+    async def withhold(latency: float) -> str:
+        # Record only what the agent receives, including an empty set of node IDs.
+        refusal = read_budget.oversized_reply(
+            tool_name,
+            state["reads"],
+            limits,
+            now=time.monotonic(),
+            reserved=state["reserved_chars"],
+        )
+        empty = ResponseMeta(retrieved=[])
+        text = _build_response(refusal, empty, latency, stale)
+        await _record_response(deps, tool_name, input_summary, text, empty)
+        _log(tool_name, input_summary, "read budget exceeded", empty, text)
+        return text
+
     try:
         async with _graph_turn(deps, tool_name, waits_for_user):
             mismatch = (
@@ -585,38 +648,73 @@ async def _run_with_timeout(
                 # to call `use_graph`. The gate's whole value is a message the
                 # agent can act on, so a refusal produced *outside* the tool
                 # brings its own summary in.
-                summarise = _wrong_graph_summary
+                summary = _wrong_graph_summary(result, meta)
+            elif refusal := read_budget.read_refusal(
+                tool_name,
+                state["reads"],
+                limits,
+                now=time.monotonic(),
+                reserved=state["reserved_chars"],
+                render_empty=lambda body: _build_response(body, ResponseMeta(), 0.0, stale),
+            ):
+                result, meta = refusal, ResponseMeta(retrieved=[])
+                summary = "read budget exhausted"
+
+            if summary is not None:
+                latency = _elapsed_ms(start)
+                response_text = _build_response(result, meta, latency, stale)
             else:
+                charge = tool_name in read_budget.METERED_TOOLS
                 async with asyncio.timeout(timeout) as deadline:
                     result, meta = await coro()
-        latency = _elapsed_ms(start)
-        summary = summarise(result, meta)
-        response_text = _build_response(result, meta, latency, stale)
+                    latency = _elapsed_ms(start)
+                    summary = output_summary_fn(result, meta)
+                    response_text = render(
+                        result, lambda body: _build_response(body, meta, latency, stale)
+                    )
+                    if response_text is not None and pending_retrievals:
+                        for node in pending_retrievals:
+                            await deps["storage"].store_node(node)
+                        # The reply size is fixed before stamping. Include the
+                        # time spent on those writes in the log.
+                        meta.latency_ms = _elapsed_ms(start)
+        if response_text is None:
+            return await withhold(latency)
         await _record_response(deps, tool_name, input_summary, response_text, meta)
         _log(tool_name, input_summary, summary, meta, response_text)
+        settle(sent=True)
         return response_text
     except Exception as e:
+        settle(sent=False)
         latency = _elapsed_ms(start)
         # A provider or the store may raise TimeoutError before our own limit.
-        if not (isinstance(e, TimeoutError) and deadline is not None and deadline.expired()):
+        if isinstance(e, TimeoutError) and deadline is not None and deadline.expired():
+            summary = "TIMEOUT"
+            error_msg = (
+                f"{tool_name} timed out after {timeout}s. The user can raise the limit with "
+                "`EPIMEMER_TOOL_TIMEOUT_SECONDS` or `tool_timeout_seconds` in their settings file. "
+                "Tell the user."
+            )
+            if on_timeout is not None:
+                error_msg += " " + await on_timeout()
+                latency = _elapsed_ms(start)
+            _tool_logger.error(error_msg)
+        else:
+            summary = "ERROR"
+            error_msg = str(e)
             _tool_logger.exception(f"{tool_name} failed: {e}")
-            meta = ResponseMeta(latency_ms=latency)
-            response_text = _error_response(str(e), latency, stale)
-            _log(tool_name, input_summary, "ERROR", meta, response_text, error=str(e))
-            return response_text
-        error_msg = (
-            f"{tool_name} timed out after {timeout}s. The user can raise the limit with "
-            "`EPIMEMER_TOOL_TIMEOUT_SECONDS` or `tool_timeout_seconds` in their settings file. "
-            "Tell the user."
-        )
-        if on_timeout is not None:
-            error_msg += " " + await on_timeout()
-            latency = _elapsed_ms(start)
-        _tool_logger.error(error_msg)
         meta = ResponseMeta(latency_ms=latency)
-        response_text = _error_response(error_msg, latency, stale)
-        _log(tool_name, input_summary, "TIMEOUT", meta, response_text, error=error_msg)
+        response_text = render(
+            {"error": error_msg}, lambda body: _error_response(body, latency, stale)
+        )
+        if response_text is None:
+            return await withhold(latency)
+        _log(tool_name, input_summary, summary, meta, response_text, error=error_msg)
+        settle(sent=True)
         return response_text
+    finally:
+        # A cancelled request never reaches either return above.
+        settle(sent=False)
 
 
 # --- Tools ---
@@ -1174,6 +1272,7 @@ async def memory_search(
             graph is active.
     """
     deps = ctx.lifespan_context
+    pending_retrievals: list[EpistemicNode] = []
     return await _run_with_timeout(
         "epimemer.search",
         lambda: tools.search(
@@ -1191,12 +1290,14 @@ async def memory_search(
             timeline_id=timeline_id,
             include_corroboration=include_corroboration,
             record_retrieval=deps["config"].record_retrieval,
+            pending_retrievals=pending_retrievals,
             event_bus=deps.get("event_bus"),
         ),
         ctx,
         f"query={query[:50]}",
         lambda r, m: f"nodes={m.nodes_returned}",
         expected_graph=expected_graph,
+        pending_retrievals=pending_retrievals,
     )
 
 
@@ -3379,6 +3480,8 @@ async def memory_find_nodes(
 async def memory_list_sources(
     ctx: Context,
     expected_graph: str | None = None,
+    name_contains: str | None = None,
+    max_results: int | None = None,
 ) -> str:
     """Discover the distinct source/origin nodes in the active graph.
 
@@ -3388,13 +3491,19 @@ async def memory_list_sources(
     linked to documents rather than to nodes.
 
     Args:
+        name_contains: Only show sources whose names contain this text.
+            Capitalisation does not matter.
+        max_results: Show at most this many matching sources, most cited first.
+            Choose at least 1. If more match, `truncated` is true.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
     """
     deps = ctx.lifespan_context
     return await _run_with_timeout(
         "epimemer.list_sources",
-        lambda: tools.list_sources(storage=deps["storage"]),
+        lambda: tools.list_sources(
+            storage=deps["storage"], name_contains=name_contains, max_results=max_results
+        ),
         ctx,
         "",
         lambda r, m: f"sources={len(r['sources'])}",
@@ -3406,6 +3515,8 @@ async def memory_list_sources(
 async def memory_list_relations(
     ctx: Context,
     expected_graph: str | None = None,
+    name_contains: str | None = None,
+    max_results: int | None = None,
 ) -> str:
     """Discover the distinct user-defined relationship labels in the active graph.
 
@@ -3416,13 +3527,19 @@ async def memory_list_relations(
     longer nominates can be read back rather than re-asked.
 
     Args:
+        name_contains: Only show labels that contain this text.
+            Capitalisation does not matter.
+        max_results: Show at most this many matching labels, most used first.
+            Choose at least 1. If more match, `truncated` is true.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
     """
     deps = ctx.lifespan_context
     return await _run_with_timeout(
         "epimemer.list_relations",
-        lambda: tools.list_relations(storage=deps["storage"]),
+        lambda: tools.list_relations(
+            storage=deps["storage"], name_contains=name_contains, max_results=max_results
+        ),
         ctx,
         "",
         lambda r, m: f"relations={len(r['relations'])}",
@@ -4980,7 +5097,7 @@ async def _judge_for_write(
 
     def refuse(error: str) -> tuple[None, str]:
         latency = _elapsed_ms(start)
-        response = _error_response(error, latency, _stale_warning(deps))
+        response = _error_response({"error": error}, latency, _stale_warning(deps))
         _log(
             tool_name,
             gate_input,

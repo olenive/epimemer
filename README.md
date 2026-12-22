@@ -280,6 +280,8 @@ A variable wins over the project's file, which wins over your own. A leading
 | `EPIMEMER_RECORD_RETRIEVAL` | `true` | Whether `search` stamps `retrieved_at` on what it returns. `false` disables it, which blinds the `never_retrieved` nomination; ranking is unaffected either way |
 | `EPIMEMER_IMPORTANCE_STEP` | `0.25` | How much of the gap to its bound one `judge_importance` call closes, up or down. Nothing moves importance automatically |
 | `EPIMEMER_TOOL_TIMEOUT_SECONDS` | `30.0` | Timeout per tool operation |
+| `EPIMEMER_READ_BUDGET_CHARS` | `10000` | Characters a session can read from the graph. At half the limit, the agent must check with you before reading more. |
+| `EPIMEMER_READ_BUDGET_WINDOW_SECONDS` | `3600` | How far back to count reads, in seconds. Agents on the same connection share the limit. |
 | `EPIMEMER_APPROVED_AGENTS` | (empty) | Comma-separated agent ids the user admits as judges in every graph this server opens. The approval channel for clients without an approval prompt of their own, and the only one that reaches an embedded store. See [ATTRIBUTION.md](https://github.com/olenive/epimemer/blob/main/docs/ATTRIBUTION.md) |
 | `EPIMEMER_CLIENT_SESSION_ID` | `CLAUDE_CODE_SESSION_ID`, else unset | The client conversation this server serves, part of the seat a judge is confirmed in. Claude Code sets `CLAUDE_CODE_SESSION_ID` for every stdio server and keeps it across a reconnect, so there it needs no setting. See [INTEGRATION.md](https://github.com/olenive/epimemer/blob/main/INTEGRATION.md) |
 | `EPIMEMER_CLIENT_STATE_DIR` | `~/.epimemer/client-state` | Where the `epimemer client-state record` hook records which model is behind each conversation. Give the hook the same directory with `--dir` if you change it |

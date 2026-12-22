@@ -237,10 +237,18 @@ that say opposite things:
 `configure_warnings` sets what a graph does with them; ask the user before
 changing it.
 
-One kind is about the server and not the graph: `stale_server` comes on
-every response, errors included, while the server runs an older Epimemer
-than the one installed. Its message says what to do, and no setting turns it
-off.
+Some warnings come from the server. `stale_server` means the running version
+differs from the installed one. Follow its instructions to reconnect.
+`reflect_partial` tells you which checks remain. If you see
+`reflect_timed_out`, tell the user before trying again.
+
+`read_budget` means this session has used at least half its allowance for
+graph reads. Tell the user what you are trying to do and ask whether you
+are on the right track before reading more. By default, the warning starts
+at 5,000 characters and the limit is 10,000 in a rolling hour. Subagents
+on the same connection share the allowance. `review` counts towards it.
+`reflect` stays available. If a reply would exceed the remaining allowance,
+Epimemer withholds it and suggests a narrower request.
 
 **Human-in-the-loop.**
 - When a response returns `notify_user: true`, whichever warning it came
