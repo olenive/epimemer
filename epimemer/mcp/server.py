@@ -734,23 +734,18 @@ async def memory_segment(
     expected_graph: str | None = None,
     judge_token: str | None = None,
 ) -> str:
-    """Segment text and store the document. Returns segment IDs for you to decompose.
+    """Segment text and store the document. To split text into passages, let
+    the server choose the cuts or supply your own. The response gives each
+    segment's id and `char_count`. Use your copy of the text to read each
+    passage.
 
-    This is step 1 of the two-step ingest flow. Each segment includes an ID and
-    char_count. Use your copy of the original text to extract topics, facts,
-    and inferences for each segment, then call store_decomposition.
+    Check `doubts` even after a successful call. The document is already
+    stored. If a cut splits a sentence from a qualifier or mixes subjects,
+    use `resegment` before extracting anything.
 
-    The result's `doubts` lists reasons the server thinks its own cut is poor,
-    each a `{kind, detail}`, such as a long document left as one passage or a
-    cut in the middle of a sentence; it is empty when the cut looks sound. A
-    doubt refuses nothing and the passages are stored. When a doubt is right,
-    or a passage spans two subjects or splits a sentence from what qualifies
-    it, call `resegment` with your own cuts before you decompose; otherwise
-    decompose as usual.
-
-    Topics: distinct themes discussed (1-5 sentence descriptions).
-    Facts: atomic, verifiable, grounded statements.
-    Inferences: higher-level interpretive derivations (explicitly provisional).
+    Then call `store_decomposition` with topics, facts and inferences per
+    segment. Topics describe themes. Facts are individual claims grounded in
+    the passage. Inferences are provisional interpretations.
 
     Args:
         content: The text to segment and store.
@@ -761,28 +756,19 @@ async def memory_segment(
             api, chat).
         published_by: Optional publishing/authoring entity (e.g. "BBC"). Resolved-
             or-created as an entity Topic and linked to the document.
-        published_at: When the document was published, as an imprecise instant:
-            {"instant_kind": "precise", "at": "1970-06-01"} for a date, or
-            {"instant_kind": "named", "label": "spring 1970"} for a phrase the
-            text gives without a date. Omit it when the document carries no
-            publication date — it is deliberately **not** defaulted to now, since
-            an undated document must not end up claiming its facts were witnessed
-            on the day you happened to ingest it. Supply only what the document
-            says, never a date you know from elsewhere.
+        published_at: Use the document's own date, such as
+            {"instant_kind":"precise","at":"1970-06-01"},
+            or its own words, such as {"instant_kind":"named","label":"spring 1970"}.
+            Omit if undated. Never supply today's date or an outside date as a guess.
         metadata: Optional metadata to attach to the document.
         segmentation_strategy: "paragraph" or "semantic". Uses server default if omitted.
             Refused together with `cuts`.
-        cuts: Your own cut, for a document you already know the rules will cut
-            badly: a transcript, a contract, a long note with no blank lines.
-            One anchor per passage, in order: the text the passage begins with,
-            copied exactly from the document, at least three words or twelve
-            characters. Each is found at its first occurrence after the end of
-            the one before, so lengthen an anchor to reach a later occurrence.
-            The first must begin the document, since text before it would
-            belong to no passage, and one anchor alone makes the document one
-            passage. A malformed list is refused whole, every problem named,
-            and nothing is written. Omit it to let the server cut, which is
-            right for ordinary prose.
+        cuts: Optional list of exact opening text for each passage, in order. Start
+            at the beginning of the document. Each anchor needs at least three
+            words or twelve characters. The first match after the previous anchor
+            wins, so lengthen repeated text to make it unique. One anchor keeps the
+            whole document together. Invalid cuts refuse the call before storage.
+            Omit `segmentation_strategy` when supplying cuts.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
         judge_token: The token your `claim_agent` returned, so this write is credited to
@@ -894,182 +880,84 @@ async def memory_store_decomposition(
     expected_graph: str | None = None,
     judge_token: str | None = None,
 ) -> str:
-    """Store your decomposition of segments into topics, facts, and inferences.
+    """Store facts and other claims after segment returns the passage ids.
+    Check the cuts first. Use `resegment` if needed. Extract
+    topics, facts, and inferences per passage, then send one call per metacontext.
 
-    This is step 2 of the two-step ingest flow. Call this after segment
-    with your extracted nodes.
+    Pass `document_id` from `segment`, `metacontext_id` (`the-real` for real
+    claims), `expected_graph` and `judge_token`. For each entry in `segments`,
+    supply `segment_id` and lists of `topics`, `facts` or `inferences`. Items can
+    be text or objects with `content` and optional `tags`. For topics only, put
+    the name in `content` and the explanation in `description`. For facts only,
+    use `claim_kind` of "state" for a condition or "event" for an occurrence.
+    Omit it if unsure. Give a one-line `confidence_basis` with any confidence.
+    Use only dates the document supports.
 
-    The response includes stores_since_reflect and reflect_threshold. When
-    reflect_suggested is true, suggest running reflect to the user. The count
-    belongs to the active graph, so it accumulates across reconnects and follows
-    a use_graph switch.
+    Include `tag_descriptions` mapping every new tag name to a short explanation,
+    including tags on individual items. If the server refuses missing
+    descriptions, supply them and resend.
 
-    It also includes **historical_twins**: facts you just stored that are
-    word-for-word a claim the graph previously retired as `historical`. That is
-    a recurrence — the same claim true again — and the fix is `restore` with the
-    named `historical_id`, not two nodes saying the same thing. It only catches
-    verbatim matches; run check_conflicts for the ones phrased differently,
-    which is most of them.
+    If `reflect_suggested` is true, suggest `reflect` to the user. The store
+    count belongs to the graph and survives reconnects. Ask before acting on
+    `backup_suggested`.
+
+    `historical_twins` lists verbatim matches to retired historical claims.
+    If one holds again, use `restore` with its `historical_id` and the new
+    document. Run `check_conflicts` for claims worded differently.
 
     Args:
         document_id: The document ID returned by segment.
-        segments: List of decomposed segments. Each entry:
-            segment_id: str — from segment result
-            topics/facts/inferences: each item is either a content string, or
-              an object {"content": str, "tags": ["billing", ...],
-              "importance": 0.8, "confidence": 0.9, "confidence_basis": "...",
-              "claim_kind": "state", "description": "..."} to attach per-node
-              tags, either value prior, (on facts) the condition-or-occurrence
-              judgment, and (on topics) prose saying what the topic covers.
-            importance: 0.0–1.0, default 0.5. Set it only when you already know
-              a node is unusually consequential or unusually disposable —
-              importance is properly judged at reflect time, and
-              `judge_importance` is how it changes later.
-            confidence: 0.0–1.0 — how well the record would back this claim up
-              if it were challenged. A property of the evidence, not of how far
-              you agree with the conclusion, and not of how much it matters.
-              **Omit it** unless one of these fits; omitting means "stated
-              plainly, no specific reason to doubt or specially trust it", and
-              is recorded as unrated rather than as a middling score.
-                0.3 — the source hedges ("reportedly", "one account says"), is
-                     partisan on this point, or the claim is your reading of
-                     the text rather than something it states
-                0.7 — stated as established, by a source in a position to know
-                0.9 — a primary or authoritative source *for this claim*: the
-                     person about their own preference, the spec about its own
-                     behaviour, the original announcement
-              Rate per node, never per document — one message can carry a 0.9
-              preference and a 0.3 guess from the same person. Inside a
-              metacontext the metacontext is the record, so a fictional fact can
-              honestly be 0.9. Never lower it for contradiction or for age:
-              record_contradiction and created_at carry those already, and
-              unlike a frozen prior they stay current.
-            confidence_basis: one line saying why. Asked for whenever you
-              supply a confidence other than the 0.5 default — a high prior
-              nobody can review later is worth little — but never required.
-            description: **topics only**, and supplying it on a fact or an
-              inference is an error. A sentence or two saying what the topic
-              covers, kept beside `content` rather than folded into it, because
-              `content` is the name tags and `find_nodes` resolve by. Worth
-              writing wherever the name alone would not tell a reader what the
-              topic is about. A claim carries no description: its wording is the
-              claim.
-            claim_kind: "state" or "event" — **facts only**, and supplying it on
-              a topic or inference is an error. Ask what kind of thing is being
-              claimed, not how strongly:
-                "state" — a condition that holds over a period, and can hold
-                     again later. "Labour is in government", "the city is called
-                     Leningrad", "the service runs on port 8080"
-                "event" — something that happened on an occasion. "Labour won
-                     the election", "the city was renamed", "the deploy failed
-                     at 14:02"
-              This is the judgment fact deduplication is gated on, and it is the
-              one nothing downstream can make: two documents years apart yield
-              near-identical sentences, and merging them is right for a state
-              (one condition, two periods) and fabricates history for an event
-              (two elections become one twenty-seven-year victory). You have the
-              document in front of you — the tense, the sentences either side,
-              whether "the election" is a particular one — and a later merge
-              sees two stripped sentences with none of it.
-              **Omit it when you genuinely cannot tell.** Omitted means unjudged,
-              and the fact does not merge until `rejudge` supplies a kind,
-              which costs a tidier graph; guessing costs corroboration that
-              was never earned.
-            validity: when *this document* says the claim was true. A list,
-              because one source can assert several separate periods ("Labour
-              governed 1997–2010, and again from 2024"). It is recorded against
-              this document, so two sources may disagree without either being
-              overwritten. **Omit it entirely unless the text tells you** — that
-              is the common case and costs nothing.
-              Each entry: {"start": <instant>, "end": <instant>, "basis":
-              "stated" | "inferred", "witnessed_at": <instant>, "timeline_id":
-              "..."}. An <instant> is one of:
-                {"instant_kind": "precise", "at": "1924-01-31"} — a date given
-                {"instant_kind": "named", "label": "during the Renaissance"} —
-                     a period the text names but does not date. Store the words;
-                     do not convert them to a date yourself
-                {"instant_kind": "unknown"} — there is a boundary and the text
-                     does not give it. The default for a missing endpoint
-                {"instant_kind": "unbounded"} — there is no boundary at all
-                     ("water is H₂O"). Never use it for "not stated"
-              `unknown` and `unbounded` are the distinction the whole field
-              exists for: *"the city is named Leningrad"* has an unknown start,
-              and guessing either way invents information.
-              basis: "stated" if the dates are in the text; "inferred" if you
-              read them off tense or context ("the city *is* called Leningrad"
-              in a 1970 document leaves the end open). Both are honest; **a date
-              you know from world knowledge and the document does not give is
-              neither, and must not be supplied at all** — an invented interval
-              is indistinguishable from a documented one once stored.
-              witnessed_at: a moment the document asserts the claim held at
-              ("as of March 1990…"). Worth giving when the period itself is
-              unknown: it is the only thing that lets two undated facts be shown
-              to have held at the same time.
-              timeline_id: omit for real-world dates. Give it for in-universe
-              time (a novel's chronology), so fictional and real dates are never
-              compared as though they shared a clock.
-        metacontext_id: **Required** — the metacontext every claim in this document
-            is asserted in, applied to every node in it. Pass `the-real` for
-            real-world claims: that is the conventional id and the ordinary
-            answer, and it is what you want whenever the claims would hold in
-            every other metacontext here. Like any metacontext, it has to exist in this
-            graph first — `create_metacontext` takes a chosen id. Pass a
-            metacontext id for fiction, a named source, or a perspective.
-            It is required because a claim has to say which world it is about.
-            A node with no metacontext is one nobody spoke for: nothing compares it,
-            nothing merges it, and no scoped search returns it. A stated metacontext
-            carries your judge and is named on the ingest journal row, so a
-            wrong one is findable with `review` and fixable with `reassign_metacontext`.
-            Nothing here prevents a wrong metacontext; it makes one recoverable.
-            **One metacontext per call, so split a mixed document into two.** A
-            discussion of a novel that also states a fact about its real author
-            is two calls: the in-world claims in the novel's metacontext, the
-            author's biography in `the-real`.
-            A stated id must already exist **in this graph**: ids are per
-            graph, so one carried over from another names nothing here, and a
-            node standing in an id that resolves nowhere shares a metacontext
-            with no other node, so it is never compared, never merged, and
-            missing from every metacontext-scoped search including the
-            metacontext you meant. A wrong id is refused, and the refusal lists
-            the metacontexts that do exist.
-        tags: Optional document-level tag names applied to every node. Each tag
-            becomes (or reuses) a Topic linked by a tagged_with_topic edge. Every node
-            also gets a sourced_from edge to the document. Where no topic
-            node created from a tag answers, a tag also reuses a topic that
-            was not created from one: a stored topic with exactly the tag's
-            content, or, where neither name has a space in it, a topic of
-            the same name up to case and separators, stored or among this
-            call's `topics`. The response then warns with
-            `tag_joined_topic`, giving that topic's description, so check it
-            is what the tag means. A topic already merged with a tag of the
-            same name raises no warning: that merge made the check.
-        tag_descriptions: {tag name: one line saying what the tag covers}.
-            **Required for every tag in this call that does not exist yet, both
-            document-level and per-node; the call is refused without them and
-            nothing is written.** The refusal names the tags that need a line,
-            so add them and resend. Write what somebody reading the tag a month
-            from now would need: "the 11 September 2026 development session" for
-            `dev-session-2026-09-11`, "how a claim's period is recorded, per
-            source" for `validity`. Without one a tag is embedded on its own
-            characters, so two dated sessions score 0.99 against each other and
-            every reflect asks you to merge two different days of work.
-            One dict for the whole call, covering both places a tag can appear.
-            Names match up to case and separators, the way tags themselves
-            resolve. An entry for a tag this graph already describes is **not**
-            written and comes back in `warnings`: changing a live description is
-            enrichment, through apply_reflection. An entry for an existing tag
-            that has no description yet **is** written, so a graph fills in as
-            it is used. The same holds for a topic a tag reuses: its own
-            description stands, and one without a description takes yours. A
-            call that creates no tags needs no dict.
-        timeline_id: Optional timeline to propose timepoints onto — use it when
-            the document belongs to a timeline you have already created (a
-            novel's chronology, a project history). It must exist. Omitted,
-            proposals go to the shared "Extracted" timeline.
-        propose_timepoints: Dates stated in node content ("on 12 March 1997",
-            "the 1990s") become timepoints linked by TIMELINK, so content-time
-            mode has something to show. Vague expressions stay undated rather
-            than being guessed at. Set false to skip.
+        segments: Each entry needs the `segment_id` from `segment` and lists of `topics`,
+            `facts` or `inferences`. Each item can be a content string or an object
+            with `content` and any applicable fields below.
+
+            - `tags` is a list of names for this node alone.
+            - `description` is for topics only. Keep the name in `content` and explain
+              what it covers in one or two sentences.
+            - `claim_kind` is for facts only. Use "state" for a condition that can
+              hold over a period or recur and "event" for a particular occurrence.
+              Separate events can sound identical. Omit the kind when unsure. An
+              unjudged fact cannot merge until `rejudge` supplies its kind.
+            - `importance` ranges from 0 to 1 and defaults to 0.5. Omit it unless the
+              node clearly matters much more or less than usual. Change it later with
+              `judge_importance`.
+            - `confidence` rates evidence for this claim in its metacontext, from 0
+              to 1. Omit it when you have no particular reason for a rating. Give a
+              one-line `confidence_basis` with every rating. Use 0.3 for a hedge or
+              your interpretation, 0.7 for an informed source stating an established
+              fact and 0.9 for a primary authority on this point. Rate each claim
+              separately. Age, disagreements and importance do not change this rating.
+            - `validity` lists periods supported by this document. Omit it unless the
+              text supplies evidence. Never add dates from outside knowledge. Each
+              period can carry `start`, `end`, `basis`, `witnessed_at` and `timeline_id`.
+              Use "stated" for explicit dates and "inferred" for dates supported by
+              context. Use `witnessed_at` for a moment the document says the claim
+              held. Give `timeline_id` for dates on a separate clock. Omit it for
+              real-world dates.
+
+            Write dates as {"instant_kind":"precise","at":"1924-01-31"} or keep a
+            named period as {"instant_kind":"named","label":"during the Renaissance"}.
+            A missing endpoint defaults to {"instant_kind":"unknown"}. Use
+            {"instant_kind":"unbounded"} only when there is no boundary at all.
+        metacontext_id: Required for every node in this call. Use `the-real` for real-world
+            claims. Separate a mixed document into one call per metacontext. The id
+            must exist in this graph. A refusal lists valid ids. Use `create_metacontext`
+            for a new one. Find mistakes with `review` and correct them with
+            `reassign_metacontext`.
+        tags: Tag names for every node in the document. Each becomes or reuses a topic
+            node linked by `tagged_with_topic`. A tag can also reuse an existing topic
+            by exact name or, for names without spaces, ignoring case and separators.
+            Check that the description in any `tag_joined_topic` warning fits your tag.
+        tag_descriptions: One mapping from tag names to single lines explaining what distinguishes
+            each tag. Include every new tag, both document-wide and per node. A missing
+            line refuses the whole call before writing. Supply the listed descriptions
+            and resend. Names match across case and separators. Existing descriptions
+            stand and you get a warning. A missing description can be filled here.
+            Use `apply_reflection` to change one.
+        timeline_id: Use an existing timeline for proposed timepoints or omit to use the
+            shared "Extracted" timeline.
+        propose_timepoints: Set false to skip linking dates in node content to timepoints.
+            Vague time expressions stay undated.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
         judge_token: The token your `claim_agent` returned, so this write is credited to
@@ -1146,106 +1034,55 @@ async def memory_search(
     include_corroboration: bool = False,
     expected_graph: str | None = None,
 ) -> str:
-    """Search the epistemic memory graph.
+    """Search memory to answer a question. Use `find_nodes` to list nodes linked
+    to a specific source or topic. For graph cleanup use `reflect`.
 
-    Hybrid retrieval: embedding similarity and keyword matching run
-    independently and are fused by rank, then graph expansion pulls in what the
-    winners connect to. Results always include metacontext labels and computed
-    review labels (superseded_candidate / evidence_stale / evidence_merged /
-    contested) so you can see when a node may be outdated, have stale evidence,
-    rest on a premise that absorbed another claim, or be contested before relying
-    on it.
+    **Pass identifiers, names and exact phrases as `terms`.** Embeddings can
+    miss a ticket id, error code or filename. Search combines keyword matching
+    and embedding similarity by rank, protects each declared term's best hit,
+    then follows graph edges from the winners. Set `graph_hops=0` to skip
+    expansion. By default the graph records when returned nodes were retrieved.
 
-    **Pass identifiers, names and exact phrases you care about as `terms`.** A
-    ticket id, an error code, a person's name, a filename. Embeddings shred
-    those — `JIRA-4417` becomes word pieces pooled with the rest of the
-    sentence, so every other ticket id scores about as well — and keyword
-    matching supplies the term rarity similarity has no notion of. A declared
-    term's best hit is kept even if rank fusion would otherwise have cut it.
+    Check these fields before relying on a result.
 
-    Each returned node carries `provenance`: `lexical` (a term matched its
-    content), `segment` (a term matched the passage it came from), `vector`
-    (similarity), or `expanded` (reached by an edge from one of those). The
-    response also carries `segments` — the passages that matched, which answer
-    *where did I read that?* rather than *what do I believe?*
+    - `metacontexts` says where the claim holds. Read any `review` flag as a
+      warning and mention it. A newer claim may replace this one
+      (`superseded_candidate`), its evidence may have changed (`evidence_stale`),
+      a premise may have absorbed another claim (`evidence_merged`), or a
+      dispute may still be open (`contested`).
+    - `status` distinguishes a current claim (`active`) from one true in its
+      own period (`historical`) or judged wrong (`corrected`, only on request).
+      When a replacement and a retired version both match, the replacement
+      carries the older match in `earlier_versions`.
+    - `provenance` tells you what matched. Look for `lexical` for node text,
+      `segment` for a source passage, `vector` for similarity and `expanded`
+      for a neighbour. Read `segments` for the original wording.
+    - `validity` gives each source's dates. Sources can disagree. Use
+      `valid_as_of` to ask what held at a given time. It groups results without
+      dropping any. Each node's `valid_at` is `valid` if a source places it
+      there and `unknown` otherwise. The top-level `valid_at` groups ids.
+      Missing dates never prove a claim false.
 
-    **Read each result's `status` before leaning on it.** `active` is a current
-    claim. `historical` is one the world moved past — still right of its period,
-    which is why it is returned, and wrong to quote as current. `corrected` is
-    one concluded false, and only appears if you asked for it.
+    **When counting independent sources**, set `include_corroboration=true`.
+    This costs extra time. Check the nodes and documents before quoting the
+    count. Each distinct publisher counts once. Each document without a
+    publisher counts separately, so check `unattributed_documents`. The count
+    tells you nothing about confidence or whether publishers copied each other.
 
-    A claim's retired versions do not each take a slot. When a retired node and
-    the claim that replaced it both match, the replacement is the result and the
-    retired one comes back as `earlier_versions` on it — id, a content preview
-    and its status — so one answer arrives with its history attached instead of
-    four near-identical rows.
-
-    **`validity` says when a claim was true, per source.** Each entry is one
-    source and the periods it asserts; two sources may disagree and neither is
-    overwritten. Most nodes have none, and its absence means nobody dated the
-    claim — not that the claim is undated in the world.
-
-    **`valid_as_of` asks what was true then, and answers with groups.** Every
-    result gets `valid_at`: `valid` (some source asserts it held then) or
-    `unknown` (nobody says), with the same split repeated as id lists at the top
-    level. Nothing is excluded, and that is deliberate — an interval says what a
-    source asserts and asserts nothing about the outside, so a moment nobody
-    dated is unknown rather than false. A filter would turn a missing date into a
-    confident "no", which is the one answer this memory must not invent.
-
-    **`include_corroboration` asks how many independent sources back a claim.**
-    Off by default because it is expensive, not because it is unimportant. Turn
-    it on when independence is the question — *is this one report repeated, or
-    several outlets agreeing?* — and expect the search to take noticeably
-    longer.
-
-    Read the number for what it counts: **distinct publishers**, not strength of
-    evidence. Three hedged reports from three outlets score 3, exactly as three
-    confident ones would, so it does not interact with `confidence` and neither
-    substitutes for the other. Documents naming no publisher stand as their own
-    source, and `unattributed_documents` says how many did — a graph ingested
-    without attribution scores lower for that reason alone. Every source names
-    the nodes and documents behind it, so an implausible number can be checked
-    rather than taken on trust.
-
-    **`adjacent_periods` is not a rejection list — read it.** A claim whose
-    stated periods provably fall clear of this one's is about a *different*
-    stretch of time, so it is not a second witness and does not count; it comes
-    back here instead, with its publisher and its own periods. Both claims are
-    true and both remain in the graph. Where your search returned one of the
-    pair and not the other, this is the only place the other appears — so treat
-    an entry as *"the graph also knows what was true next door"*, and follow it
-    if the period matters to the question you were asked.
-
-    **`agreeing_inferences` lists inferences judged to draw the same
-    conclusion as this one.** They are not counted, since two conclusions
-    agreeing is not a second witness to either. Report them as agreement.
-
-    For provenance/topic listings (which nodes came from X / are about Y), use
-    find_nodes, not search.
+    Read `adjacent_periods` for claims about other periods, even when they
+    didn't appear in the main results. Report `agreeing_inferences` as agreement.
+    Neither group adds to the count.
 
     Args:
         query: Natural language search query.
         k: Maximum number of results per retrieval arm.
         node_types: Filter to specific types: "topic", "fact", "inference".
         graph_hops: Number of graph traversal hops from the fused results.
-        metacontexts: Optional — the metacontexts to search, as a list. Results are
-            nodes standing in **any** of them, and no metacontext inherits another: a
-            question about a novel's world read against real history names both
-            (`["world-of-anarres", "the-real"]`), and one about only what the
-            novel says names one. Omit the list to search every metacontext, which is
-            a coherent question rather than an unstated assumption — the reason
-            this is optional where the metacontext on ingest is not. Every id must
-            exist in this graph; one that does not resolve is refused rather
-            than quietly narrowing the search to the metacontexts that do.
-            Scoping applies to the whole response, not the node list alone:
-            `edges` keeps only edges between nodes you were shown, and
-            `segments` keeps only passages with something extracted from them
-            standing in a metacontext you named. So a scoped search drops a
-            passage nothing was extracted from, where an unscoped one returns
-            every passage that matched. A named metacontext that builds on
-            another appears in `metacontext_bases`, with the base and where the
-            two diverge; name the base too when you want the history they share.
+        metacontexts: Return nodes in any named metacontext. Omit to search all. Every id
+            must exist here. A metacontext never includes its base automatically.
+            See `metacontext_bases` for where they diverge. Name both to include
+            shared history. A scoped search returns only edges between visible nodes
+            and passages with material extracted in the named metacontexts.
         terms: Exact strings that matter — identifiers, names, phrases. Matched
             whole and ORed; each matches only documents containing all of its
             words. Omit and the keyword arm falls back to the query's own words,
@@ -1511,28 +1348,21 @@ async def memory_supersede_by(
     expected_graph: str | None = None,
     judge_token: str | None = None,
 ) -> str:
-    """Supersede a node by an already-existing node (resolve outdated/contradiction).
+    """Supersede a node with another already in the graph. Use `update` for
+    new content. Choose whether this is a correction or the world changed.
+    If unsure, use `record_contradiction` and leave both claims active.
 
-    Marks old_id retired and joins it to existing_id with the lineage edge that
-    matches `because` — `superseded_by` for a correction,
-    `temporally_followed_by` for a world-change. Flags inferences that depended
-    on old_id as evidence_stale, and clears any supersession candidacy on it.
-    The existing node is unchanged. Use when the current truth is already in the
-    graph; use `update` when you have new content.
-
-    On "the_world_changed", the retired node keeps its own sources, tags and
-    relationships: it is still true of its period, and what its sources said
-    about it stays said about it. `existing_id` is untouched, since its
-    provenance is its own.
+    Retires `old_id`, links it to `existing_id` and flags dependent inferences
+    as `evidence_stale`. Clears supersession candidacy on the retired claim.
+    The replacement stays unchanged.
 
     Args:
         old_id: The node being retired.
         existing_id: The existing node that supersedes it.
-        because: Why old_id is being retired — "it_was_wrong" (it was mistaken)
-            or "the_world_changed" (it was correct and remains correct of its
-            period, just not current). No default, and no guessing: if you
-            cannot tell the two apart, `record_contradiction` and leave the pair
-            contested rather than inventing a reason. See `update`.
+        because: Required. Use "it_was_wrong" for a correction (`superseded_by`) or
+            "the_world_changed" for a claim that held in its period
+            (`temporally_followed_by`). A historical claim keeps its sources,
+            tags and relationships.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
         judge_token: The token your `claim_agent` returned, so this write is credited to
@@ -2169,125 +1999,69 @@ async def memory_reflect(
     expected_graph: str | None = None,
     only: list[str] | None = None,
 ) -> str:
-    """Analyse the memory graph and return candidates for you to act on.
+    """Check the graph for potential contradictions, similar topic pairs, stale
+    evidence and other cleanup work. This proposes changes. You decide which
+    to apply. Ask the user before archiving anything.
 
-    Reads only — nothing here changes the graph. Identifies:
-    - similar_pairs: similar topic pairs that could be consolidated under a
-      parent (this also covers duplicate source/tag/entity Topics). Answer
-      one with apply_reflection `merges`, `parents`, or a verdict in
-      `similarities`. A pair of one name, both written without a space and
-      equal up to case and separators, such as a tag `table-sessions` beside
-      a topic `table_sessions`, is listed whatever its similarity and carries
-      `same_name: true`. Merge it or record a verdict in `similarities`;
-      unjudged, it comes back on every reflect
-    - split_candidates: topics with high internal variance that could be
-      split. A topic somebody stood behind since its material last moved (a
-      description confirmed or written, a split declined) is not offered
-      again until it moves. Answer each one with `splits` or
-      `splits_declined`; unanswered, it returns
-    - enrichment_candidates: topics whose description wants writing or
-      re-reading. A topic somebody has already described is nominated when
-      material under it was **created, archived or superseded** since that
-      moment, and the nomination shows `since`, the `changed_material` itself
-      (newest first, at most 20 of them) and `changed_count`. A topic nobody
-      has described yet has no moment to measure from, so it arrives with
-      `since: null` and a `sample` of its material instead. Either way
-      `material_count` says how much the description stands over. Answer each
-      one with apply_reflection — `enrichments` with a new sentence, or
-      `descriptions_confirmed` with the topic id where the description still
-      fits. One you leave unanswered comes back on every reflect
-    - contradictions: potential contradictions between facts (same-metacontext
-      only), both sides active, since that is what makes them rivals. Resolve
-      one with supersede_by or record_contradiction, or record a verdict in
-      apply_reflection `similarities` where the two do not conflict
-    - inference_merge_candidates: two near-identical active inferences resting
-      on at least one premise in common, the shape a fact merge produces,
-      each with `shared_premises`, a `similarity` and any `warnings` about
-      the merge that would result. Merge them with merge_inferences where
-      they are one conclusion, or judge the pair in apply_reflection
-      similarities: "distinct" where they are two, "one_claim" where they
-      agree and are worth keeping as two readings. Unjudged, the pair comes
-      back on every reflect
-    - temporal_contradictions: open disputes about the order of timepoints, on
-      the same terms as the contradictions between claims. Answer each with
-      resolve_temporal_contradiction; one left unanswered comes back on every
-      reflect until it is answered or held
-    - recurrences: a live fact saying what a `historical` one said, meaning the
-      claim is true again rather than in conflict. Resolve with restore
-      (node_ids=[the historical id], sourced_from=<the document>) — not with
-      supersede_by, and not by leaving two nodes saying the same thing
-    - boundary_proposals: where a succession lets one claim's period close and
-      the next one's open — the successor's own start date moved onto the
-      predecessor, which no single document could supply. Each shows `current`
-      and `proposed` for the period it would change, and the claim and source
-      that license it. Accept the ones you agree with via
-      apply_reflection(boundaries=[...]); the basis becomes `inferred`, and
-      nothing is written until you ask. Decline the rest via
-      apply_reflection(boundaries_declined=[...]) with a reason: a decline is
-      what stops a proposal returning on every reflect
-    - unsound_inferences: an inference whose premises no source puts in the same
-      period — *"X was true 1997–2010"* and *"Y was true from 2024"*, combined
-      into a conclusion. It reports the pairs and their dates, never a verdict:
-      decide whether the inference survives, narrow it to a period, or retire it
-      with supersede_by. It stays silent unless both premises carry dates and
-      those dates provably fall clear, so it says *no source asserts these were
-      ever both true* — not that they never were
-    - similar_inferences: two active inferences saying nearly the same thing
-      from premises they do not share, each side shown with its premises.
-      Judge each pair with apply_reflection similarities: "one_claim" where
-      they draw the same conclusion, "distinct" where they only look alike.
-      Between inferences a `similarity` edge is listed by corroboration as
-      agreement and not counted. Unjudged, the pair comes back on every reflect
-    - archival_candidates: nodes worth setting aside, each with a `reason`:
-      `evidence_stale`, `never_retrieved` or `stale_judgment`, at most 20 a
-      pass. Ask the user before archiving any with
-      apply_reflection archivals. A `never_retrieved` nominee (a node nothing
-      links to and no search has returned) has three answers: `archivals`,
-      `retained`, which keeps it for good, and `deferred`, which puts it off
-      for a number of reflect rounds that doubles each time. A deferred node
-      whose wait is over comes back first in its class carrying `deferred`:
-      how many times it was put off, the round of the last time, how many
-      rounds it has waited, why, by whom, and `next_wait`, the rounds another
-      deferral would hold it back for. `stale_judgment` asks for a judgment,
-      not an archival. Unanswered, a nominee comes back on every reflect
-    - pending_review: active nodes already flagged for resolution
-      (superseded_candidate / evidence_stale / evidence_merged / contested),
-      with the related ids to act on via apply_reflection supersessions /
-      supersede_by. evidence_merged asks for a re-read rather than a
-      resolution: the premise absorbed another claim, so check the inference
-      still says what the survivor's wording supports, then record the
-      re-read with apply_reflection retained, covers naming the absorbed ids
-      it lists. Unrecorded, it comes back on every reflect
-    - similar_relations: likely-synonymous user relationship labels. Judge each
-      one with apply_reflection relation_verdicts, recording
-      "distinct"/"synonymous". Nothing rewrites an edge either way — a label is
-      a word this graph uses, and recording what you decided about two of them
-      is the whole action. A pair you leave unjudged comes back on every
-      reflect, for ever
-    - relation_pairs_suppressed: how many label pairs standing relation
-      verdicts kept out of similar_relations this pass — an empty list beside a
-      non-zero count means already judged, not nothing similar; `list_relations`
-      shows the verdicts themselves
-    - truncated: the names of any lists that hit `max_nominations` and were cut
-      to their highest-scoring entries. Empty on an ordinary graph. When a list
-      is named here, treat it as *this graph is denser than one pass can
-      report*: act on what came back and reflect again, rather than reaching for
-      a bigger number — the remainder is the weakest end of the ranking
+    **If the call fails or times out without results, stop and tell the user.**
+    Never scan the graph or ask a subagent to replace this check. A subagent
+    can help judge the nominations you received.
 
-    An empty list means the check ran and found nothing. If time runs out,
-    `partial` is true. `not_reached` names the requested lists that are missing,
-    including `cut_short`, the list interrupted during its check. `cut_short` is
-    null if no check was interrupted. Act on the nominations you received,
-    then follow `retry`. If a check used the whole time, tell the user and
-    run only the independent checks that remain. `temporal_contradictions` is
-    always present. Only a complete call without `only` clears the store count.
+    **If `partial` is true**, act on the returned nominations, then follow
+    `retry`. An empty result list means the check found nothing. Missing
+    requested lists appear in `not_reached`. `cut_short` names the interrupted list or
+    is null. If one check used all the time, tell the user and run only the
+    remaining independent checks with `only`. Every response with results
+    includes `temporal_contradictions`.
 
-    Review the candidates and call apply_reflection with your decisions.
+    `max_nominations` limits the reply and saves no analysis time. For lists
+    in `truncated`, the weakest matches are left out. Act on what came back,
+    then reflect again.
+    Only a complete pass without `only` clears the store count. It advances
+    the round if there were new stores.
 
-    On a large graph the response is long. A subagent can judge the nominations
-    this call returned, which keeps the decisions out of your main context.
-    If this call fails, tell the user. Never ask a subagent to do the work
-    of `reflect` in its place.
+    **Answer every nomination.** Unanswered ones return. Use
+    `apply_reflection` for the fields below unless another tool is named.
+    Read the warnings and ask the user about decisions you cannot make alone.
+
+    - `pending_review` lists flagged claims. Resolve replacements with
+      `supersessions` or `supersede_by`. Recheck stale evidence. For
+      `evidence_merged`, reread the inference against the surviving premise.
+      If it stands, use `retained` with `covers` naming the absorbed ids.
+    - `archival_candidates` lists up to 20 nodes per pass. Use `judgments` for
+      `stale_judgment` and revisit the inference for `evidence_stale`. For
+      `never_retrieved`, choose user-approved `archivals`, a permanent keep
+      (`retained`) or a wait (`deferred`, doubling each time up to a cap).
+    - `enrichment_candidates` shows changed material or a sample for an
+      undescribed topic. Write `enrichments` or use `descriptions_confirmed`
+      if the description still fits.
+    - `similar_pairs` includes `same_name` matches regardless of score. Use
+      `merges` for duplicates, `parents` for related topics or `similarities`
+      for a verdict.
+    - `split_candidates` flags high variance within a topic. Use `splits` or
+      `splits_declined`.
+    - `contradictions` compares active facts in the same metacontext. Use
+      `supersede_by` for a replacement, `record_contradiction` for an open
+      dispute or `similarities` if they do not conflict.
+    - `recurrences` means a historical claim holds again. Use `restore` with
+      the historical id in `node_ids` and the new document in `sourced_from`.
+    - `inference_merge_candidates` share premises. Check the warnings before
+      using `merge_inferences`. For pairs you keep separate and for
+      `similar_inferences` (no shared premise), use `similarities` with
+      `one_claim` for agreement or `distinct` for different conclusions.
+      Agreement adds no independent witness.
+    - `unsound_inferences` flags premises with no overlap in the dates sources
+      give. Check the evidence, narrow the period or retire the inference.
+      The dates alone cannot prove the premises never held together.
+    - `temporal_contradictions` concerns the order of timepoints. Use
+      `resolve_temporal_contradiction`.
+    - `boundary_proposals` suggests dates inferred from a succession. Compare
+      `current` and `proposed`. Use `boundaries` or give a reason in
+      `boundaries_declined`.
+    - `similar_relations` suggests synonymous labels. Use `relation_verdicts`
+      (`distinct` or `synonymous`). Edges stay unchanged.
+      `relation_pairs_suppressed` counts prior verdicts that hid pairs.
+      Inspect them with `list_relations`.
 
     Args:
         similarity_threshold: Cosine similarity threshold for finding similar pairs.
@@ -2431,221 +2205,106 @@ async def memory_apply_reflection(
     expected_graph: str | None = None,
     judge_token: str | None = None,
 ) -> str:
-    """Apply your reflection decisions to the memory graph.
+    """Apply reflection decisions after reviewing `reflect`. Use this to
+    merge topics, record verdicts or archive nodes. **Get user approval before
+    archiving.** Send the lists you need with `expected_graph` and
+    `judge_token`.
 
-    Call this after reviewing reflect results. All arguments optional.
+    If the server reports a malformed batch, it wrote nothing. Fix the listed
+    errors and resend. A refused or skipped judgment affects just that entry.
+    Check `*_refused`, `*_skipped` and warnings before retrying. Other entries
+    may already have taken effect.
+
+    Each argument below takes a list. Send ids for `archivals`,
+    `descriptions_confirmed` and `splits_declined`. For the rest send objects.
+
+    - `parents` needs children_ids and content. `merges` needs source_ids and
+      content. Use a parent to keep related topics active. Merge duplicates only.
+    - `splits` needs topic_id and subtopics. `enrichments` needs topic_id
+      and description.
+    - `similarities` needs pair (two ids), verdict ("distinct" or "one_claim")
+      and because. Only "one_claim" can add corroboration between facts.
+    - `relation_verdicts` needs pair (two labels), kind from the nomination,
+      verdict ("distinct" or "synonymous") and because.
+    - `supersessions` needs old_id, by_id and because ("it_was_wrong" or
+      "the_world_changed"). Leave an uncertain pair contested.
+    - `retained` and `deferred` need node_id and because. For a keep, set
+      covers to exactly the outstanding evidence ids. Omit covers for a
+      permanent keep of a never-retrieved node. Defer only never-retrieved nodes.
+    - `judgments` needs node_id, direction ("up" or "down") and reason.
+    - `boundaries` takes node_id, source_id, endpoint, at and timeline_id
+      from the proposal. Accept only dates supported by the two documents.
+      The whole period becomes inferred. For `boundaries_declined`, add reason.
 
     Args:
-        similarities: What you decided about a pair reflect nominated
-            (similar_pairs, contradictions, similar_inferences and the like)
-            that you are **not** otherwise acting on; without a verdict the
-            same pairs keep coming back. Each: {pair: [a_id, b_id], verdict: "one_claim" |
-            "distinct", because: str}.
-            Use "one_claim" when the two really do say the same thing and
-            something blocked the merge — an event, or an unjudged claim_kind;
-            it writes a `similarity` edge, which **corroboration counts** between
-            facts and lists as agreement between inferences, plus an `assessed`
-            edge. For a similar_inferences pair, use "one_claim" where the two
-            draw the same conclusion.
-            Use "distinct" when they merely look alike; it writes `assessed`
-            only, and writes nothing corroboration reads. Recording a decline as
-            a similarity is how a graph starts manufacturing its own support, so
-            reach for "one_claim" only when you would have merged.
-            Either way the pair stops being nominated. `because` is required.
-            Pairs that could not be recorded come back in `similarities_refused`
-            with a reason. Across metacontexts only "one_claim" is refused, and
-            wants record_variant instead; "distinct" is recorded.
-        parents: Consolidate similar topics under a new parent (non-destructive;
-            children stay active). Each: {children_ids: [str], content: str}
-            content = your synthesized parent description. The parent inherits
-            the metacontext its children **all** stand in; a group standing in
-            different metacontexts is refused into `parents_refused`, because a
-            parent drawn from a fiction claim and a real one would assert in
-            both worlds. Synthesise within a metacontext, or `reassign_metacontext` the odd one out.
-            A parent over nothing but topic nodes created from tags takes the
-            union instead: it gathers names, and a name stands in every
-            metacontext it is used from.
-        splits: Split a broad topic into subtopics.
-            Each: {topic_id: str, subtopics: [str]}
-            subtopics = list of subtopic description strings. Each subtopic
-            inherits the parent's metacontext — same content, refined.
-        splits_declined: The other answer to a split nomination, as a list of
-            topic ids: *I read the material, and it is one topic*. The detector
-            is a recall device, so most nominations end here. It records that
-            somebody looked, on the same stamp a description confirmation uses,
-            and the topic is not nominated for splitting again until its
-            material moves. Unanswered, it comes back on the next reflect.
-        enrichments: Describe a topic from its associated material.
-            Each: {topic_id: str, description: str}.
-            **The description is written beside the topic's name, never over
-            it**, so the name tags and `find_nodes` resolve by stays exactly
-            where it is: the node keeps its id, its content and every edge. A
-            topic node created from a tag is the case this is most worth doing
-            for, since a bare tag name says nothing about what the topic covers.
-            Write what the material shows the topic to be about, in a sentence
-            or two. Replacing a description keeps the previous wording on the
-            node, so nothing is lost by improving one.
-            An enrichment also records that you have just read the topic, so
-            reflect measures the next change from now.
-        descriptions_confirmed: The other answer to an enrichment nomination, as
-            a list of topic ids: *I read the description against what changed,
-            and it still covers the topic*. Use it whenever the nomination's
-            `changed_material` does not make the existing description wrong or
-            incomplete — which, once a topic is described, is the common case.
-            It writes no text and touches no history; it records that somebody
-            looked, and the topic is not nominated again until its material
-            moves. **Answer every nomination with one or the other.** An
-            unanswered one comes back on the next reflect unchanged, exactly as
-            an unjudged pair does.
-        merges: Fuse near-duplicate topics into one combined topic; the sources
-            are retired as MERGED history. Each: {source_ids: [str], content: str}.
-            A merge is applied only if every pair of sources is at least 0.92
-            similar, a fixed bar this call does not change, else it is
-            rejected: counted in `merges_rejected` and listed in
-            `topic_merges_refused` with the lowest-scoring `pair`, its
-            `similarity` and the `threshold` it fell below. Sources of one name
-            merge whatever their similarity: a pair reflect marks `same_name`,
-            or tags whose names differ only in case and separators. Use this
-            only for true duplicates, and `parents` for merely related topics.
-            Sources standing in different metacontexts are refused into
-            `topic_merges_refused`: the survivor stands in every metacontext its
-            sources stood in, so a cross-metacontext merge asserts in one world
-            what was only ever claimed in another. A merge of nothing but
-            topic nodes created from tags is not refused: it gathers names,
-            and a name stands in every metacontext it is used from.
-        supersessions: Resolve flagged/contested nodes from reflect's
-            pending_review by superseding the losing node with an existing one.
-            Each: {old_id: str, by_id: str, because: str}, where `because` is
-            "it_was_wrong" (a correction) or "the_world_changed" (the old claim
-            still holds of its period — a renamed city, a change of government).
-            There is no default: filing a world-change as an error is how the
-            graph forgets its own history. Atomic; the winner is unchanged and
-            dependent inferences are flagged evidence_stale.
-        archivals: Archive trivial nodes from reflect's archival_candidates, as
-            a list of node ids. **Ask the user before passing anything here** —
-            archival is a human-approved verdict, like resolving a
-            contradiction. Nothing is deleted: the response carries an
-            archive_data export, and `restore` puts a node back. Never archive
-            an inference on your own initiative; a flagged one means its evidence
-            changed, which is a reason to re-derive it. Only an active node is
-            archived: any other id comes back in `archivals_skipped` with the
-            reason: unknown, already archived, or not active, with its status.
-        retained: *Reviewed, and it stands* — the verdict opposite to
-            `archivals`, for a nominee you looked at and decided to keep. Each:
-            {node_id: str, because: str, covers: [str] | None}.
-            **`covers` must be exactly the node's outstanding reasons.** They
-            are stored on the verdict, so a later change is a reason no
-            confirmation covers and the node is nominated again. Missing ids
-            are refused, and surplus ids are refused too: an anchor on a reason
-            nobody named would pre-cover a change nobody has seen, which is the
-            one thing anchoring exists to prevent. The ids are the ones
-            `reflect` shows beside the node in `pending_review` under
-            `evidence_stale` or `evidence_merged`, and only the ones still
-            listed: a reason a standing keep already anchors to is dropped
-            from the worklist and refused here.
-            **Omit `covers` where the nomination names no reason**, a node
-            nothing links to and nothing has retrieved. The node is then kept
-            for its own sake, and passing any id for such a node is refused.
-            **That keep is permanent**: with no reason to cover, nothing that
-            happens later can be a reason it failed to cover, so the node is
-            not offered again unless `reopen` withdraws the keep. Where you
-            mean *not now* rather than *keep it*, use `deferred`.
-            **Not `judgments`.** Use that where the importance was wrong; use
-            this where the importance is right and the node has simply been
-            re-read. Raising importance to stop a nomination is how one field
-            comes to mean both *how consequential this is* and *do not nominate
-            this*. Nothing here refuses the batch: every entry not recorded
-            comes back in `retained_skipped` with the reason, including a node
-            named in both `archivals` and `retained`, where archival wins, and
-            one named in both `retained` and `deferred`, which is refused in
-            both.
-        deferred: *Not now, ask again later*, the third answer to a
-            `never_retrieved` nominee from reflect's archival_candidates. Each:
-            {node_id: str, because: str}. `because` is required. The node is
-            left out of archival_candidates for a number of reflect rounds: 2
-            after the first deferral, doubling each time after it, up to 32
-            (`configure_deferral` changes both). A round is a reflect that
-            completes with at least one store since the previous reflect.
-            When the wait is over it comes back first among the
-            never_retrieved nominees carrying `deferred`, with what you said.
-            Accepted only for a node the nominator's test counts as a
-            `never_retrieved` nominee right now, which a node past the 20-item
-            limit still is. Everything else comes back in `deferred_skipped`
-            with the
-            reason, including a node also named in `archivals` (archival wins)
-            or in `retained` (refused in both). `deferrals_recorded` lists each
-            one written as {node_id, count, due_after_rounds}.
-            `reopen(node_ids=[node_id])` withdraws a deferral still waiting.
-        judgments: Re-judge importance, typically for `stale_judgment` nominees
-            from reflect's archival_candidates. Each: {node_id: str, direction:
-            "up"|"down", reason: str, related_id: str | None}. Unlike archivals
-            this is yours to decide — a change of degree, not a status verdict —
-            and it is the right answer whenever a nominee should be kept but no
-            longer treated as important. Judging it up is equally valid and
-            equally useful: either way the judgment clock moves and the node
-            leaves the stale set.
-        relation_verdicts: What you decided about a pair from reflect's
-            similar_relations. The only thing to do with one: nothing rewrites
-            an edge, so the judgment is the whole action. Each: {pair:
-            [label_a, label_b], kind: str, verdict: "distinct" | "synonymous",
-            because: str} — copy `kind` from the nomination; it has no default,
-            so an entry omitting it is refused rather than judged against a
-            kind you never stated.
-            Use "distinct" when the two name different relationships that
-            happen to look alike: a servant *works for* a master in a world with
-            no employment relation, while a corporation *employs* a consultant
-            who does very little work. Near-identical strings, opposite
-            meanings, and the nominator sees only strings.
-            Use "synonymous" when they really are one relationship written two
-            ways. Nothing acts on it — no edge is relabelled and no label stops
-            existing — and recording it is still worth doing: it is a judgment,
-            and the alternative is being asked again. Use `describe_relation` to
-            say in each label's own description that the other is the same
-            relationship; a described vocabulary is what stops the third and
-            fourth synonym being coined.
-            **Either way the pair is not nominated again** unless
-            `reopen(relation_labels=[a, b], reason=...)` puts it back, so judge
-            it rather than clearing the list. `because` is required. Entries
-            that could not be recorded come back in `relation_verdicts_refused`
-            with a reason — a pair you have already judged the same way is one
-            of them.
-        boundaries: Accept boundary proposals from reflect's
-            `boundary_proposals` — where one claim's period ends and the next
-            begins. Each: {node_id, source_id, endpoint: "start"|"end", at: ISO
-            datetime, timeline_id: str | None}, copied from the proposal you
-            agree with. **Read the proposal's `current` and `proposed` before
-            passing it**: the period's basis becomes `inferred`, so an interval
-            whose other end a document *stated* stops being reportable as
-            stated. Change nothing you cannot defend from the two documents
-            named — a date you know and neither document gives must not be
-            passed here. Requests that no longer name exactly one open period
-            come back under `boundaries_refused` with a reason rather than being
-            applied to something adjacent.
-        boundaries_declined: The other answer to a boundary proposal: *that
-            date is not when this period ended or began*. Each: {node_id,
-            source_id, endpoint, at, timeline_id: str | None, reason: str},
-            with the first five copied from the proposal. `reason` is required
-            and must say why: you are setting aside evidence the graph shows,
-            and the next reader is owed the argument. The period stays open and
-            one journal row records the decline, which is what stops this
-            proposal coming back; unanswered, it returns on every reflect. A
-            proposal for another date or the other endpoint is a different
-            question and is still offered. The two claims can still be offered
-            as a similar or contradictory pair, since nothing is written
-            between them. Entries naming an unknown claim or source, an
-            endpoint that is not "start" or "end", or a proposal already
-            declined come back under `boundaries_declined_refused` with a
-            reason. `reopen(boundary=...)` withdraws a decline.
+        similarities: Each entry needs {pair: [a_id, b_id], verdict: "one_claim" | "distinct",
+            because: str}. Judge pairs you keep separate. Use "distinct" for a
+            resemblance only. Reserve "one_claim" for claims you would merge if you
+            could. It can add corroboration between facts and records agreement between
+            inferences. Across metacontexts use `record_variant` instead of "one_claim".
+            Either verdict stops repeat nominations.
+        parents: Each {children_ids: [str], content: str} creates a parent with your
+            description. Children stay active. Group children in the same metacontext
+            or correct a misplaced child with `reassign_metacontext`. If all children
+            are topic nodes created from tags, the parent takes the union of their
+            metacontexts.
+        splits: Each {topic_id: str, subtopics: [str]} splits a broad topic. Give a
+            description per subtopic. Each inherits the parent's metacontext.
+        splits_declined: Topic ids where the material belongs together. Declining stops split
+            nominations until the material changes.
+        enrichments: Each {topic_id: str, description: str} describes a topic in a sentence
+            or two based on its material. The name, id and edges stay the same. The
+            previous description stays in history. This records a fresh review.
+        descriptions_confirmed: Topic ids whose descriptions still fit after you read the
+            changes. This records the review without changing the text. Use `enrichments` for the
+            rest. Both stop repeat nominations until the material changes.
+        merges: Each {source_ids: [str], content: str} combines duplicate topics and
+            retires the originals as merged. Use `parents` for related topics. Each
+            pair needs similarity of at least 0.92 unless it qualifies as the same
+            name. Keep sources in one metacontext unless all are topic nodes created
+            from tags. Check `topic_merges_refused` for the reason and any failing pair.
+        supersessions: Each {old_id: str, by_id: str, because: str} retires a claim in favour of
+            an existing one. Choose "it_was_wrong" for an error or "the_world_changed"
+            if the old claim held in its period. Never guess. The winner stays unchanged.
+            Dependent inferences get `evidence_stale`.
+        archivals: **Ask the user first.** Pass only approved active node ids from
+            `archival_candidates`. Revisit an inference whose evidence changed.
+            Check `archivals_skipped` and keep `archive_data` for recovery with
+            `restore`. Archiving takes priority over keeping or deferring.
+        retained: Each {node_id: str, because: str, covers: [str] | None} records a review
+            that confirms a node still stands. For `evidence_stale` or `evidence_merged`,
+            copy exactly the outstanding ids from `pending_review` into `covers`.
+            Missing or extra ids are refused. For `never_retrieved`, omit `covers`.
+            That keep lasts until `reopen`. Use `deferred` to decide later or
+            `judgments` to change importance. Sending both a keep and a deferral for
+            one node skips both.
+        deferred: Each {node_id: str, because: str} delays a currently eligible
+            `never_retrieved` nominee. Give a reason. The default wait starts at two
+            rounds and doubles up to 32. See `configure_deferral`. Only a complete
+            unrestricted reflect after new stores advances the round. Check
+            `deferrals_recorded` for the wait. Use `reopen` to end it early.
+        judgments: Each {node_id: str, direction: "up" | "down", reason: str, related_id:
+            str | None} changes importance and renews the judgment. Use this for
+            `stale_judgment` when you decide the node matters more or less.
+        relation_verdicts: Each {pair: [label_a, label_b], kind: str, verdict: "distinct" |
+            "synonymous", because: str} judges two labels. Copy `kind` from the
+            nomination. Give a reason. Choose "synonymous" only if the relationships
+            mean the same thing here. Both verdicts leave edges unchanged and stop
+            repeat nominations until `reopen`. Use `describe_relation` to explain
+            synonyms.
+        boundaries: Each {node_id, source_id, endpoint: "start" | "end", at: ISO datetime,
+            timeline_id: str | None} accepts a proposed boundary. Compare `current`
+            and `proposed`. Copy the proposal's values only if the two documents
+            support them. The whole period becomes `inferred`, even if the other
+            endpoint was stated. Exactly one open period must match.
+        boundaries_declined: Copy {node_id, source_id, endpoint, at, timeline_id} from the proposal
+            and add a nonblank `reason` explaining your decline. This keeps the period
+            open and suppresses only that proposal. A different date or endpoint can
+            still appear. Use `reopen(boundary=...)` to withdraw a decline.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
         judge_token: The token your `claim_agent` returned, so this write is credited to
             your judge.
-
-    A **malformed** entry — one missing a required key, or not an object at all
-    — refuses the whole call and writes nothing, listing every problem it found
-    so you can fix them in one pass. Resend the corrected batch; nothing in it
-    landed. This is separate from a refused *judgment*, which costs only its own
-    entry and comes back in the matching `*_refused` list.
     """
     deps = ctx.lifespan_context
     judge, refused = await _judge_for_write(
@@ -3416,15 +3075,11 @@ async def memory_find_nodes(
     limit: int = 50,
     expected_graph: str | None = None,
 ) -> str:
-    """Find nodes connected to a source node or a topic node by graph traversal.
-
-    Unlike search (vector similarity), this returns exactly the nodes linked to
-    that node: find_nodes(sourced_from="ISSUES.md") returns everything that came
-    from that document; find_nodes(tagged_with_topic="billing") returns nodes
-    about billing. Every returned node carries its `metacontexts` label. Give
-    exactly one of `sourced_from`, `tagged_with_topic` and `variants_in`.
-
-    Use this for provenance and navigation. Use `reflect` to audit or tidy a graph.
+    """Find nodes linked to a source node or a topic node by graph traversal.
+    Choose exactly one of `sourced_from`, `tagged_with_topic` and `variants_in`.
+    Use a small `limit` to trace a source or navigate. Check the returned
+    `metacontexts`. Use `search` for questions and `reflect` for cleanup.
+    Never read through the graph.
 
     Args:
         sourced_from: A document id or its `source` name: return the nodes
@@ -3438,17 +3093,10 @@ async def memory_find_nodes(
             base.
         node_types: Filter to "topic"/"fact"/"inference".
         status: Node status to list (default "active").
-        metacontexts: Optional — the metacontexts to list from, as a list.
-            Results are nodes standing in **any** of them, and no metacontext
-            inherits another, exactly as on `search`. Every id must exist in
-            this graph; one that does not resolve is refused rather than
-            quietly narrowing the listing to the metacontexts that do. Scope
-            this whenever the node you name is shared across worlds: a topic
-            node created from a tag stands in every metacontext it is used from
-            and gathers everything tagged with it, so an unscoped listing mixes
-            a novel's claims with real ones. The filter runs before `limit`, so a full
-            page is a full page of what you asked for. A named metacontext that
-            builds on another appears in `metacontext_bases`.
+        metacontexts: Filter before `limit` to nodes in any named metacontext. Every id must
+            exist here. Omit to list across all worlds. Scope shared topics to avoid
+            mixing claims. Bases appear in `metacontext_bases` and must be named
+            separately to include them.
         limit: Maximum nodes to return.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.

@@ -10,6 +10,35 @@ same machine in the same session, then replace the numbers here with the new
 ones.** Machine state moves results by tens of percent, so a same-session pair
 with unchanged controls is trustworthy and a cross-run comparison is not.
 
+## MCP catalog size
+
+Run `uv run --no-sync python scripts/measure_catalog.py` to measure every
+registered tool offline. Add tool names to measure a selection. The script
+reads definitions without starting the server or opening a graph.
+
+```sh
+uv run --no-sync python scripts/measure_catalog.py reflect search
+```
+
+`catalog_chars` includes the brackets and commas in the compact JSON list.
+`instructions_chars` counts the rules separately. `field_chars` measures each
+field's JSON value. Description lengths count the text itself. Escaping
+counts toward the rest of the schema. Compare the same tools and FastMCP
+version before and after a change. These figures measure characters and
+cannot tell you how many tokens a client sends.
+
+Checked in Codex CLI 0.179.0 on 22 December 2026. Run this separately in a
+session with `ALL_TOOLS`. It counts discovery descriptions, including generated
+declarations and repeated rules. Leave `names` empty for the full catalog.
+
+```js
+const names = new Set()
+const prefix = "mcp__epimemer__"
+const matches = ALL_TOOLS.filter(t => t.name.startsWith(prefix) &&
+  (!names.size || names.has(t.name.slice(prefix.length))))
+text({tools: matches.length, chars: matches.reduce((n, t) => n + [...t.description].length, 0)})
+```
+
 ## How to read these
 
 - **Embeddings are mocked** (`mock-384`, genuinely 384-wide) unless a row says

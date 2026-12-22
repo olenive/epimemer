@@ -69,6 +69,16 @@ visualisation hub, the process the visualiser connects to.
 - **Give every fact a `claim_kind` where the text lets you tell**, and omit it
   where it does not, which costs less than a guess.
 
+**State or event?** “The city is called Leningrad” describes a state.
+“The city was renamed” describes an event. Two reports may describe the
+same state years apart. Two similar reports of a renaming may describe
+separate events. If the passage leaves this unclear, omit `claim_kind`.
+
+**Rate each claim separately.** Someone stating their own preference is a
+primary source for that preference. Their guess about a colleague’s motives
+in the same message has weaker support. Explain the difference in
+`confidence_basis` if you give ratings.
+
 ### Cutting a document into passages (segment, resegment) {#passages}
 
 Every node you decompose records the passage it came from, and that passage
@@ -315,6 +325,11 @@ Epimemer withholds it and suggests a narrower request.
   are.
 - **`unsound_inferences`**: re-derive the inference, narrow it to a period it
   can support, or retire it with `supersede_by(because="it_was_wrong")`.
+
+**Read the dates before combining premises.** If one source places a
+condition in 1997–2010 and another places a second condition from 2024
+onwards, those dates give no evidence that both held together. Look for
+support for an overlap before relying on the inference.
 
 ### Cleanup (archival_candidates, then apply_reflection archivals) {#cleanup}
 
