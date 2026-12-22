@@ -4,6 +4,39 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] — 2026-12-22
+
+### Added
+
+- `reflect` can return partial results when it runs short of time.
+  `not_reached` names the missing lists. Follow `retry` to ask for the
+  remaining checks or skip one that ran out of time. Only a complete
+  pass without `only` clears the store count.
+- After a partial pass or a timeout, `graph_stats`, `store_decomposition`
+  and `apply_reflection` warn you about the last attempt.
+- Tool logs now include the server process ID and the length of each
+  response in characters.
+- Graph reads share a limit of 10,000 characters per server session in a
+  rolling hour. At 5,000 characters, Epimemer asks the agent to check with
+  you before reading more. If a reply would exceed the remaining allowance,
+  Epimemer withholds it and suggests a narrower request. `reflect` stays
+  available.
+- `list_sources` and `list_relations` accept `name_contains` and
+  `max_results` so you can narrow a request that exceeds the limit.
+
+### Changed
+
+- `reflect` reuses stored embeddings and compares them in batches when
+  checking whether to split a topic. On a copy of a graph with 3,298
+  active nodes, a full pass on SurrealDB fell from 39.7 to 3.3 seconds.
+- Read tools omit the data Epimemer keeps to undo a merge. You can still
+  reverse a merge or restore an archived node.
+
+### Fixed
+
+- The visualiser closes a reflection run when checks are skipped or the
+  call is cancelled.
+
 ## [0.5.5] — 2026-12-17
 
 ### Added
