@@ -11,6 +11,8 @@ after an upgrade is the new version, written against modules the server
 loaded in their old form. `tests/mcp/test_no_late_imports.py` holds the rule.
 """
 
+import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -4729,24 +4731,51 @@ async def configure_warnings(
 class ReflectProgress(BaseModel):
     running: str | None = None
     finished: int = 0
+    planned: tuple[str, ...] = ()
 
 
-# The phases `reflect` reports to the visualization strip, in execution order.
-# Named here so the topology and the calls below cannot drift apart.
-REFLECT_PHASES = (
-    "topic_consolidation",
-    "split_detection",
-    "enrichment_scan",
-    "contradiction_detection",
-    "recurrence_detection",
-    "soundness_check",
-    "inference_merge_nomination",
-    "similar_inference_nomination",
-    "boundary_proposals",
-    "pending_review",
-    "archival_nomination",
-    "relation_consolidation",
+# Cleanup first, then the measured order on the exported graph. Recurrences
+# share the pairs from contradiction detection and must follow it.
+REFLECT_CHECKS = (
+    ("pending_review", "pending_review"),
+    ("archival_nomination", "archival_candidates"),
+    ("enrichment_scan", "enrichment_candidates"),
+    ("topic_consolidation", "similar_pairs"),
+    ("similar_inference_nomination", "similar_inferences"),
+    ("soundness_check", "unsound_inferences"),
+    ("inference_merge_nomination", "inference_merge_candidates"),
+    ("relation_consolidation", "similar_relations"),
+    ("boundary_proposals", "boundary_proposals"),
+    ("contradiction_detection", "contradictions"),
+    ("recurrence_detection", "recurrences"),
+    ("split_detection", "split_candidates"),
 )
+REFLECT_PHASES = tuple(phase for phase, _ in REFLECT_CHECKS)
+
+
+def reflect_selection(only: list[str] | None) -> list[str]:
+    lists = [key for _, key in REFLECT_CHECKS]
+    if only is None:
+        return lists
+    valid = [*lists, "temporal_contradictions"]
+    unknown = sorted(set(only).difference(valid))
+    if unknown or not only:
+        reason = "Unknown result lists: " + ", ".join(unknown) if unknown else "Empty selection"
+        raise ValueError(f"{reason}. Choose from {', '.join(valid)}.")
+    return [key for key in lists if key in only]
+
+
+def _stalled_reflect_advice(missing: Sequence[str], *, conditional: bool = False) -> str:
+    """Skip a check that spent the whole budget, including any dependents."""
+    first, *rest = missing
+    lead = "If the same lists are still missing, tell" if conditional else "Tell"
+    advice = f"{lead} the user that `{first}` ran out of time. Do not repeat the same request."
+    if first == "contradictions" and "recurrences" in rest:
+        rest.remove("recurrences")
+        advice += " `recurrences` also needs that check."
+    if rest:
+        advice += f" Run the other checks with `reflect(only={json.dumps(rest)})`."
+    return advice
 
 
 # Every nominee list built out of *pairs*. Pairs grow faster than the node set
@@ -4818,6 +4847,8 @@ async def reflect(
     relation_similarity_threshold: float = 0.9,
     max_nominations: int = MAX_NOMINATIONS,
     progress: ReflectProgress | None = None,
+    budget_seconds: float | None = None,
+    only: list[str] | None = None,
     warning_policy: WarningPolicy | None = None,
     event_bus: InProcessEventBus | None = None,
     deferral_defaults: DeferralSettings | None = None,
@@ -4843,6 +4874,11 @@ async def reflect(
     from `ServerConfig`; `None` is the built-in one.
     """
 
+    loop = asyncio.get_running_loop()
+    deadline = None if budget_seconds is None else loop.time() + budget_seconds
+    selected = reflect_selection(only)
+    if progress is None:
+        progress = ReflectProgress()
     model_id = embedding_provider.model_id
 
     # 2. Find similar topic pairs for consolidation. A pair that is one name is
@@ -4867,30 +4903,42 @@ async def reflect(
 
     # 3. Find split candidates (topics with high internal variance)
     async def _splits():
-        candidates = []
+        eligible = []
+        items = {}
         for topic in await _active_topics():
             nodes = await _material_for(topic)
-            # A topic somebody stood behind since its material last moved is
-            # not re-offered: `description_reviewed_at` records *last stood
-            # behind what this topic says and covers*, and a split decline
-            # stamps it too. Without this the same topics came back on every
-            # reflect, 97 of them on one real graph, every one already read.
             since = topic.description_reviewed_at
-            if since is not None and not changed_since(nodes, since):
+            if len(nodes) < 4 or (since is not None and not changed_since(nodes, since)):
                 continue
-            material = material_contents(nodes)
-            if len(material) < 4:
-                continue
-            material_vectors = await embedding_provider.embed(material)
-            if should_split(material_vectors):
-                candidates.append(
-                    {
-                        "topic_id": topic.id,
-                        "topic_content": topic.content,
-                        "material": material,
-                    }
-                )
-        return candidates
+            eligible.append((topic, nodes))
+            items.update((node.id, node) for node in nodes)
+
+        if not items:
+            return []
+        # A fact can appear under many topics. Fetch its vector once and
+        # preserve the order of the material within each topic for clustering.
+        stored = await storage.get_embeddings_for_items(list(items), model_id=model_id)
+        # During a migration the same model id can have several vector widths.
+        # Treat incompatible vectors as missing so the matrix has one width.
+        vectors = {}
+        for key, records in stored.items():
+            for record in records:
+                if len(record.vector) == embedding_provider.dimension:
+                    vectors[key] = record.vector
+                    break
+        missing = [node for key, node in items.items() if key not in vectors]
+        if missing:
+            fresh = await embedding_provider.embed([embedding_text(node) for node in missing])
+            vectors.update((node.id, v) for node, v in zip(missing, fresh, strict=True))
+        return [
+            {
+                "topic_id": topic.id,
+                "topic_content": topic.content,
+                "material": material_contents(nodes),
+            }
+            for topic, nodes in eligible
+            if should_split([vectors[node.id] for node in nodes])
+        ]
 
     # 4. Find topics whose description wants writing or re-reading.
     #
@@ -5142,65 +5190,64 @@ async def reflect(
         relation_pairs_suppressed = sweep.suppressed
         return sweep.pairs
 
-    # Reflect is the longest operation in the system and the one users most want
-    # to watch, but it is plain functions rather than a Petri net — so it
-    # declares a synthetic linear topology and fires it by hand. Without a bus
-    # `phase` is a bare await, so watching cannot change what is computed.
-    progress = progress or ReflectProgress()
-    async with phase_pipeline(event_bus, "reflect", REFLECT_PHASES) as run_phase:
-
-        async def phase(name, work, *, tokens):
+    checks = {
+        "pending_review": _pending_review,
+        "archival_nomination": _archival,
+        "enrichment_scan": _enrichment,
+        "topic_consolidation": _consolidation,
+        "similar_inference_nomination": _similar_inferences,
+        "soundness_check": _unsound,
+        "inference_merge_nomination": _inference_merges,
+        "relation_consolidation": _relations,
+        "boundary_proposals": _boundaries,
+        "contradiction_detection": _contradictions,
+        "recurrence_detection": _recurrences,
+        "split_detection": _splits,
+    }
+    plan = [
+        (phase, key)
+        for phase, key in REFLECT_CHECKS
+        if key in selected or (key == "contradictions" and "recurrences" in selected)
+    ]
+    progress.planned = tuple(key for _, key in plan)
+    result = {}
+    cut_short = None
+    async with phase_pipeline(event_bus, "reflect", [name for name, _ in plan]) as run_phase:
+        for name, key in plan:
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                break
             progress.running = name
-            rows = await run_phase(name, work, tokens=tokens)
+            work = run_phase(name, checks[name], tokens=len)
+            if remaining is None:
+                rows = await work
+            else:
+                task = asyncio.create_task(work)
+                try:
+                    rows = await asyncio.wait_for(task, remaining)
+                except TimeoutError:
+                    # A storage timeout raised by the work itself is an error.
+                    if not task.cancelled():
+                        raise
+                    cut_short = key if key in selected else "recurrences"
+                    progress.running = None
+                    break
             progress.finished += 1
             progress.running = None
-            return rows
-
-        similar_pairs = await phase("topic_consolidation", _consolidation, tokens=len)
-        split_candidates = await phase("split_detection", _splits, tokens=len)
-        enrichment_candidates = await phase("enrichment_scan", _enrichment, tokens=len)
-        contradictions = await phase("contradiction_detection", _contradictions, tokens=len)
-        recurrences = await phase("recurrence_detection", _recurrences, tokens=len)
-        unsound_inferences = await phase("soundness_check", _unsound, tokens=len)
-        inference_merge_candidates = await phase(
-            "inference_merge_nomination", _inference_merges, tokens=len
-        )
-        similar_inferences = await phase(
-            "similar_inference_nomination", _similar_inferences, tokens=len
-        )
-        boundary_proposals = await phase("boundary_proposals", _boundaries, tokens=len)
-        pending_review = await phase("pending_review", _pending_review, tokens=len)
-        archival_candidates = await phase("archival_nomination", _archival, tokens=len)
-        similar_relations = await phase("relation_consolidation", _relations, tokens=len)
+            if key in selected:
+                result[key] = rows
+    not_reached = [key for key in selected if key not in result]
 
     # Outside the phase pipeline, deliberately. Every phase above is a scan
     # somebody may want to watch; this is one read of each timeline record, with
     # the contradictions already stored rather than recomputed, so a phase event
     # for it would report a step that is over before the strip draws it.
-    temporal_contradictions = [
+    result["temporal_contradictions"] = [
         _contradiction_payload(timeline.id, contradiction)
         for timeline in await storage.query_timelines()
         for contradiction in timeline.temporal_contradictions
         if contradiction.is_open and not contradiction.held
     ]
-
-    result = {
-        "similar_pairs": similar_pairs,
-        "split_candidates": split_candidates,
-        "enrichment_candidates": enrichment_candidates,
-        "contradictions": contradictions,
-        # Beside the claim contradictions and on the same terms: an unanswered
-        # nomination comes back on every reflect until it is answered or held.
-        "temporal_contradictions": temporal_contradictions,
-        "recurrences": recurrences,
-        "unsound_inferences": unsound_inferences,
-        "inference_merge_candidates": inference_merge_candidates,
-        "similar_inferences": similar_inferences,
-        "boundary_proposals": boundary_proposals,
-        "pending_review": pending_review,
-        "archival_candidates": archival_candidates,
-        "similar_relations": similar_relations,
-    }
 
     # What was declined once and put back. Attached here rather than inside each
     # nominator, because the question *has this been reopened* has one answer for
@@ -5210,23 +5257,25 @@ async def reflect(
     #
     # `similar_relations` is missing on purpose: the sweep resolves label names
     # to records and attaches its own, because nothing out here holds those ids.
-    reopened = await reopen_notes(storage)
-    if reopened:
-        for key, target_of in (
-            ("similar_pairs", lambda c: [c["topic_a"]["id"], c["topic_b"]["id"]]),
-            ("contradictions", lambda c: [c["fact_a"]["id"], c["fact_b"]["id"]]),
-            ("recurrences", lambda c: [c["fact_a"]["id"], c["fact_b"]["id"]]),
-            ("inference_merge_candidates", lambda c: [ref["id"] for ref in c["inferences"]]),
-            ("similar_inferences", lambda c: [ref["id"] for ref in c["inferences"]]),
-            ("archival_candidates", lambda c: [c["node_id"]]),
-            # Keyed on (claim, source) rather than the whole question, so a
-            # reopen of one endpoint also annotates a proposal on the other
-            # endpoint of the same source's period. An accepted imprecision:
-            # the note carries the reason, and the reader can see which
-            # endpoint and date it named.
-            ("boundary_proposals", lambda c: [c["node"]["id"], c["source_id"]]),
-        ):
-            annotate_reopened(result[key], target_of, reopened)
+    reopen_targets = (
+        ("similar_pairs", lambda c: [c["topic_a"]["id"], c["topic_b"]["id"]]),
+        ("contradictions", lambda c: [c["fact_a"]["id"], c["fact_b"]["id"]]),
+        ("recurrences", lambda c: [c["fact_a"]["id"], c["fact_b"]["id"]]),
+        ("inference_merge_candidates", lambda c: [ref["id"] for ref in c["inferences"]]),
+        ("similar_inferences", lambda c: [ref["id"] for ref in c["inferences"]]),
+        ("archival_candidates", lambda c: [c["node_id"]]),
+        # Keyed on (claim, source) rather than the whole question, so a
+        # reopen of one endpoint also annotates a proposal on the other
+        # endpoint of the same source's period. An accepted imprecision:
+        # the note carries the reason, and the reader can see which
+        # endpoint and date it named.
+        ("boundary_proposals", lambda c: [c["node"]["id"], c["source_id"]]),
+    )
+    if any(result.get(key) for key, _ in reopen_targets):
+        reopened = await reopen_notes(storage)
+        for key, target_of in reopen_targets:
+            if reopened and result.get(key):
+                annotate_reopened(result[key], target_of, reopened)
 
     # Cap the quadratic lists, and say which ones were cut. Applied here,
     # in one place over `CAPPED_KEYS`, rather than inside each phase: the phase
@@ -5244,6 +5293,8 @@ async def reflect(
     # memory to the response.
     truncated: list[str] = []
     for key in CAPPED_KEYS:
+        if key not in result:
+            continue
         result[key], was_cut = _capped(result[key], max_nominations)
         if was_cut:
             truncated.append(key)
@@ -5258,7 +5309,15 @@ async def reflect(
     # sum. Like `truncated` it is metadata about what the lists above do not
     # show: label pairs standing relation verdicts kept out of
     # `similar_relations` this pass.
-    result["relation_pairs_suppressed"] = relation_pairs_suppressed
+    if "similar_relations" in result:
+        result["relation_pairs_suppressed"] = relation_pairs_suppressed
+    result.update(partial=bool(not_reached), not_reached=not_reached, cut_short=cut_short)
+    if not_reached:
+        result["retry"] = (
+            _stalled_reflect_advice(not_reached)
+            if not_reached == selected
+            else f"Ask for the remaining lists with reflect(only={json.dumps(not_reached)})."
+        )
 
     # The warnings a candidate carries, filtered and published from here rather
     # than from `carry_advisories`: reflect writes nothing, so it never reaches
@@ -5274,25 +5333,27 @@ async def reflect(
     # every caller. Every warning is published all the same, muted ones
     # included, with `surfaced` carrying the difference
     # (`EVENT_LOG.md` §12.2).
-    policy = await advisory_policy(
-        storage, warning_policy if warning_policy is not None else WarningPolicy()
-    )
-    computed = [
-        [Advisory.model_validate(warning) for warning in candidate["warnings"]]
-        for candidate in result["inference_merge_candidates"]
-    ]
-    await publish_advisories(
-        event_bus,
-        policy,
-        [advisory for advisories in computed for advisory in advisories],
-        graph=storage.current_database,
-        tool="reflect",
-        judge=None,
-    )
-    for candidate, advisories in zip(result["inference_merge_candidates"], computed, strict=True):
-        candidate["warnings"] = [
-            advisory.model_dump(mode="json") for advisory in surfaced(policy, advisories)
+    merges = result.get("inference_merge_candidates", [])
+    if any(candidate["warnings"] for candidate in merges):
+        policy = await advisory_policy(
+            storage, warning_policy if warning_policy is not None else WarningPolicy()
+        )
+        computed = [
+            [Advisory.model_validate(warning) for warning in candidate["warnings"]]
+            for candidate in merges
         ]
+        await publish_advisories(
+            event_bus,
+            policy,
+            [advisory for advisories in computed for advisory in advisories],
+            graph=storage.current_database,
+            tool="reflect",
+            judge=None,
+        )
+        for candidate, advisories in zip(merges, computed, strict=True):
+            candidate["warnings"] = [
+                advisory.model_dump(mode="json") for advisory in surfaced(policy, advisories)
+            ]
 
     meta = ResponseMeta(
         nodes_returned=nominees_returned,

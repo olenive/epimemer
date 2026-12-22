@@ -249,6 +249,8 @@ async def test_reflect_timeout_reports_the_interrupted_phase(config, monkeypatch
     async def stalled_review(storage):
         await asyncio.sleep(5)
 
+    # Force the outer timeout to win, so we exercise its phase report.
+    monkeypatch.setattr("epimemer.mcp.server.REFLECT_BUDGET_SHARE", 2)
     monkeypatch.setattr(tools, "gather_pending_review", stalled_review)
     async with _session(storage, config) as server:
         error = json.loads(await _reflect(server))["error"]
@@ -293,3 +295,51 @@ async def test_the_round_follows_a_graph_switch(config):
 
         await server.call_tool("use_graph", {"name": ROUNDS_GRAPH, "confirm": True})
         assert await storage.get_reflect_round() == 1
+
+
+async def test_partial_and_selected_reflect_preserve_the_counter(config, monkeypatch):
+    import asyncio
+
+    from epimemer.mcp import tools
+
+    storage = InMemoryStorage(database=ROUNDS_GRAPH)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.5})
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    async with _session(storage, config) as server:
+        await _ingest(server, "Cats are mammals.", graph=ROUNDS_GRAPH)
+        monkeypatch.setattr(tools, "nominate_archival_candidates", stalled)
+        result = json.loads(await _reflect(server))["result"]
+        assert result["partial"] and result["cut_short"] == "archival_candidates"
+        assert result["stores_since_last_reflect"] == 1
+        assert await storage.get_reflect_counter() == 1
+        assert await storage.get_reflect_round() == 0
+
+        selected = _result(
+            await server.call_tool(
+                "reflect", {"expected_graph": ROUNDS_GRAPH, "only": ["pending_review"]}
+            )
+        )
+        assert selected["partial"] is False
+        assert "archival_candidates" not in selected
+        assert await storage.get_reflect_counter() == 1
+        assert await storage.get_reflect_round() == 0
+
+
+async def test_selected_timeout_counts_only_the_planned_checks(config, monkeypatch):
+    import asyncio
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("epimemer.mcp.server.REFLECT_BUDGET_SHARE", 2)
+    monkeypatch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.1})
+    async with _session(InMemoryStorage(database=ROUNDS_GRAPH), config) as server:
+        call = await server.call_tool(
+            "reflect",
+            {"expected_graph": ROUNDS_GRAPH, "only": ["pending_review", "archival_candidates"]},
+        )
+        assert "1 of 2 phases finished" in json.loads(call.content[0].text)["error"]

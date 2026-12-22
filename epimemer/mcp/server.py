@@ -2048,6 +2048,10 @@ async def memory_configure_warnings(
     )
 
 
+# Reserve time for the timeline read and for building the response.
+REFLECT_BUDGET_SHARE = 0.8
+
+
 @mcp.tool(name="reflect")
 async def memory_reflect(
     ctx: Context,
@@ -2055,6 +2059,7 @@ async def memory_reflect(
     relation_similarity_threshold: float = 0.9,
     max_nominations: int = tools.MAX_NOMINATIONS,
     expected_graph: str | None = None,
+    only: list[str] | None = None,
 ) -> str:
     """Analyse the memory graph and return candidates for you to act on.
 
@@ -2161,6 +2166,14 @@ async def memory_reflect(
       report*: act on what came back and reflect again, rather than reaching for
       a bigger number — the remainder is the weakest end of the ranking
 
+    An empty list means the check ran and found nothing. If time runs out,
+    `partial` is true. `not_reached` names the requested lists that are missing,
+    including `cut_short`, the list interrupted during its check. `cut_short` is
+    null if no check was interrupted. Act on the nominations you received,
+    then follow `retry`. If a check used the whole time, tell the user and
+    run only the independent checks that remain. `temporal_contradictions` is
+    always present. Only a complete call without `only` clears the store count.
+
     Review the candidates and call apply_reflection with your decisions.
 
     On a large graph the response is long. A subagent can judge the nominations
@@ -2175,6 +2188,9 @@ async def memory_reflect(
         max_nominations: Most entries returned in any one pair list. This only
             shortens the response. It saves no analysis time, so a lower
             number does not make a slow reflect faster.
+        only: Run just the checks for these result lists, for example
+            `["pending_review", "archival_candidates"]`. Asking for `recurrences`
+            also runs contradiction detection.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
     """
@@ -2186,7 +2202,7 @@ async def memory_reflect(
             f"`{progress.running}` was running." if progress.running else "No phase was running."
         )
         return (
-            f"{running} {progress.finished} of {len(tools.REFLECT_PHASES)} phases finished. "
+            f"{running} {progress.finished} of {len(progress.planned)} phases finished. "
             "Do not read the graph through with `find_nodes`, `topic_tree` or repeated "
             "searches in place of this call."
         )
@@ -2194,6 +2210,8 @@ async def memory_reflect(
     async def _do() -> tuple[dict, ResponseMeta]:
         result, meta = await tools.reflect(
             progress=progress,
+            only=only,
+            budget_seconds=REFLECT_BUDGET_SHARE * deps["config"].tool_timeout_seconds,
             storage=deps["storage"],
             embedding_provider=deps["embedding_provider"],
             similarity_threshold=similarity_threshold,
@@ -2203,13 +2221,12 @@ async def memory_reflect(
             event_bus=deps.get("event_bus"),
             deferral_defaults=deferral_defaults(deps["config"]),
         )
-        # One atomic step zeroes the counter and, if it was above zero, adds a
-        # round: a round is a reflect that completes with at least one store
-        # since the previous reflect, so reflecting twice in a row does not age
-        # a deferral by two. Here, at the end of a reflect that completed, so
-        # one that failed or timed out moves neither number.
-        completion = await deps["storage"].complete_reflect_round()
-        result["stores_since_last_reflect"] = completion.stores_cleared
+        # A partial or selected pass must not age a deferral.
+        if only is None and not result["partial"]:
+            completion = await deps["storage"].complete_reflect_round()
+            result["stores_since_last_reflect"] = completion.stores_cleared
+        else:
+            result["stores_since_last_reflect"] = await deps["storage"].get_reflect_counter()
         return result, meta
 
     return await _run_with_timeout(
@@ -2220,8 +2237,16 @@ async def memory_reflect(
         # The count of stores is graph state, so the log line takes it from the
         # result, which is built inside the call's turn and past the graph gate.
         lambda r, m: (
-            f"stores_since={r['stores_since_last_reflect']} pairs={len(r['similar_pairs'])} "
-            f"pending={len(r['pending_review'])} relations={len(r['similar_relations'])}"
+            f"stores_since={r['stores_since_last_reflect']} partial={r['partial']}"
+            + "".join(
+                f" {label}={len(r[key])}"
+                for label, key in (
+                    ("pairs", "similar_pairs"),
+                    ("pending", "pending_review"),
+                    ("relations", "similar_relations"),
+                )
+                if key in r
+            )
             # A cut response should say so where the operator reads, not only
             # where the agent does.
             + (f" truncated={','.join(r['truncated'])}" if r["truncated"] else "")

@@ -6,7 +6,7 @@ The original topic becomes the parent.
 
 Split decision:
     1. Gather material (facts, inferences) linked to the topic
-    2. Embed all material items
+    2. Reuse stored vectors and embed items missing a vector
     3. Bisect: partition into two clusters (k-means with k=2)
     4. Compare inter-cluster distance to intra-cluster spread
     5. If ratio > threshold, the split is meaningful → propose it
@@ -17,6 +17,11 @@ and applies the split through `apply_reflection`.
 """
 
 import math
+
+import numpy as np
+
+# Bound the temporary matrix of squared distances for seed selection.
+SEED_BLOCK = 512
 
 # --- Vector math helpers ---
 
@@ -39,6 +44,52 @@ def _mean_distance_to_centroid(vectors: list[list[float]], centroid: list[float]
     return sum(_euclidean_distance(v, centroid) for v in vectors) / len(vectors)
 
 
+def _roundoff(width: int) -> float:
+    """Conservative slack for dot products and the arithmetic combining them.
+
+    A sum of d products can accumulate roughly d rounding errors. Slack
+    selects comparisons to repeat using the original scalar calculation.
+    """
+    return 16 * (width + 1) * np.finfo(float).eps
+
+
+def _farthest_pair(matrix: np.ndarray, *, block: int = SEED_BLOCK) -> tuple[int, int]:
+    """Find the first farthest pair using at most block × count scores."""
+    # Repeated embeddings would turn the scalar tie check back into a
+    # quadratic loop. Only the first occurrence of each can win.
+    _, indices = np.unique(matrix, axis=0, return_index=True)
+    if len(indices) < 2:
+        return 0, 1
+    indices.sort()
+
+    # Translate away any large common offset before subtracting dot products.
+    points = matrix[indices] - matrix[0]
+    squared = np.einsum("ij,ij->i", points, points)
+    slack = _roundoff(matrix.shape[1]) * max(squared.max(), np.finfo(float).tiny)
+    best = -1.0
+    seeds = (0, 1)
+    for start in range(0, len(points) - 1, block):
+        rows = points[start : start + block]
+        # ||x - y||² = -2 x·y + ||y||² + ||x||²
+        distances_sq = rows @ points[start:].T
+        distances_sq *= -2
+        distances_sq += squared[start:]
+        distances_sq += squared[start : start + block, None]
+
+        # A rounded dot product can break a tie, and even distinct squared
+        # distances can have the same square root. Recheck contenders in
+        # row-major order so a tie always keeps the first pair.
+        for row, col in np.argwhere(distances_sq >= distances_sq.max() - slack):
+            if row >= col:
+                continue
+            i, j = int(indices[start + row]), int(indices[start + col])
+            distance = _euclidean_distance(matrix[i].tolist(), matrix[j].tolist())
+            if distance > best:
+                best = distance
+                seeds = i, j
+    return seeds
+
+
 def _bisect(vectors: list[list[float]], max_iterations: int = 20) -> tuple[list[int], list[int]]:
     """Partition vectors into two clusters using k-means with k=2.
 
@@ -49,34 +100,29 @@ def _bisect(vectors: list[list[float]], max_iterations: int = 20) -> tuple[list[
     if n < 2:
         return list(range(n)), []
 
-    # Initialize: pick the two most distant vectors as seeds
-    max_dist = -1.0
-    seed_a, seed_b = 0, 1
-    for i in range(n):
-        for j in range(i + 1, n):
-            d = _euclidean_distance(vectors[i], vectors[j])
-            if d > max_dist:
-                max_dist = d
-                seed_a, seed_b = i, j
-
-    centroid_a = list(vectors[seed_a])
-    centroid_b = list(vectors[seed_b])
+    matrix = np.asarray(vectors, dtype=np.float64)
+    seed_a, seed_b = _farthest_pair(matrix)
+    centroid_a, centroid_b = vectors[seed_a], vectors[seed_b]
+    slack = _roundoff(matrix.shape[1])
 
     for _ in range(max_iterations):
-        cluster_a: list[int] = []
-        cluster_b: list[int] = []
-        for i in range(n):
-            if _euclidean_distance(vectors[i], centroid_a) <= _euclidean_distance(
+        distances_a = np.linalg.norm(matrix - centroid_a, axis=1)
+        distances_b = np.linalg.norm(matrix - centroid_b, axis=1)
+        in_a = distances_a <= distances_b
+        close = np.isclose(distances_a, distances_b, rtol=slack, atol=0.0)
+        for i in np.flatnonzero(close):
+            in_a[i] = _euclidean_distance(vectors[i], centroid_a) <= _euclidean_distance(
                 vectors[i], centroid_b
-            ):
-                cluster_a.append(i)
-            else:
-                cluster_b.append(i)
+            )
+        cluster_a = np.flatnonzero(in_a).tolist()
+        cluster_b = np.flatnonzero(~in_a).tolist()
 
         # Handle empty clusters
         if not cluster_a or not cluster_b:
             return list(range(n)), []
 
+        # Keep Python's compensated sum for the centroids. A different
+        # summation order here can move a point across the next bisector.
         new_centroid_a = _centroid([vectors[i] for i in cluster_a])
         new_centroid_b = _centroid([vectors[i] for i in cluster_b])
 

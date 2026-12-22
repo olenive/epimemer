@@ -20,6 +20,7 @@ Usage:
         flagged = await phase("review", lambda: gather_pending(storage), tokens=len)
 """
 
+import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -78,8 +79,9 @@ async def phase_pipeline(
     for a count — so the strip shows what each phase actually found rather than
     only that it ran.
 
-    A phase that raises publishes `PipelineFailed` and re-raises: an unfinished
-    stream would leave the strip showing a run that never ends.
+    A normal exit counts only completed phases, even when the caller stops
+    early. An error or cancellation escaping the block publishes
+    `PipelineFailed` and propagates to the caller.
     """
     if bus is None:
 
@@ -90,27 +92,19 @@ async def phase_pipeline(
         return
 
     places, transitions, edges = linear_topology(phases)
-    await bus.publish(
-        PipelineStarted(
-            pipeline_name=pipeline_name,
-            place_names=places,
-            transition_names=transitions,
-            edges=edges,
-        )
-    )
-
     started = time.perf_counter()
     fired = 0
     # Accumulated so each update carries the whole picture, matching what the
     # net observer sends — the frontend merges per place, but a consumer reading
     # one event in isolation should still see the run so far.
     token_counts: dict[str, int] = {}
-    # The phase whose body is running, so a failure can name it.
+    # Include the time spent announcing the phase, as a subscriber can suspend.
     running: str | None = None
 
     async def phase(name: str, work, *, tokens=None):
         nonlocal fired, running
         index = transitions.index(name)
+        running = name
         await bus.publish(
             TransitionFired(
                 pipeline_name=pipeline_name,
@@ -119,10 +113,7 @@ async def phase_pipeline(
             )
         )
         phase_started = time.perf_counter()
-        running = name
         result = await work()
-        running = None
-        fired += 1
         await bus.publish(
             TransitionCompleted(
                 pipeline_name=pipeline_name,
@@ -138,15 +129,25 @@ async def phase_pipeline(
                 place_token_counts=dict(token_counts),
             )
         )
+        running = None
+        fired += 1
         return result
 
     try:
+        await bus.publish(
+            PipelineStarted(
+                pipeline_name=pipeline_name,
+                place_names=places,
+                transition_names=transitions,
+                edges=edges,
+            )
+        )
         yield phase
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         await bus.publish(
             PipelineFailed(
                 pipeline_name=pipeline_name,
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
                 transition_name=running,
                 transitions_fired=fired,
                 duration_ms=(time.perf_counter() - started) * 1000,

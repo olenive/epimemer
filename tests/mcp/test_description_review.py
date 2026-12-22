@@ -809,6 +809,17 @@ class TestDecliningASplit:
     def embedder(self):
         return _TwoSubjects(model_id="mock-embed", dimension=8)
 
+    async def test_split_reuses_vectors(self, storage, embedder, config, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        await _ingest(storage, embedder, config, "Doc.", tags=["mixed"], facts=TWO_SUBJECTS)
+        tag = await _named(storage, "mixed")
+        await storage.store_node(tag.model_copy(update={"description_reviewed_at": None}))
+        counted = AsyncMock(wraps=embedder.embed)
+        monkeypatch.setattr(embedder, "embed", counted)
+        assert tag.id in await _split_nominations(storage, embedder)
+        counted.assert_not_called()
+
     async def test_a_topic_never_reviewed_is_nominated(self, storage, embedder, config):
         await _ingest(storage, embedder, config, "Doc.", tags=["mixed"], facts=TWO_SUBJECTS)
         tag = await _named(storage, "mixed")

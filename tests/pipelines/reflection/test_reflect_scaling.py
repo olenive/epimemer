@@ -443,7 +443,13 @@ class TestAnswersAreUnchanged:
 
         result, meta = await reflect(storage, embedding_provider)
 
+        assert result["partial"] is False
+        assert result["cut_short"] is None
+        assert result["not_reached"] == []
         assert set(result) == {
+            "partial",
+            "cut_short",
+            "not_reached",
             "similar_pairs",
             "split_candidates",
             "enrichment_candidates",

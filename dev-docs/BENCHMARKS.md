@@ -377,6 +377,12 @@ took 33.78 seconds for the two largest topics alone. Those topics had 1,222
 and 1,276 items. Embedding all 2,540 items across four topics took 2.54
 seconds. The whole call took 38.93 seconds.
 
+On the same copy, after reusing stored vectors and comparing vectors in
+blocks, `reflect` took 1.05 seconds. Split detection took 0.51 seconds.
+The call made no embedding requests and returned the same number of
+nominations in every list. The order of the checks changed, so the first
+check to use shared data now pays for reading it.
+
 `--reflect-phases` runs a second, watched `reflect` and reports each phase's
 share. 2,400 nodes, templated, mock embeddings, recorded 2026-08-30, before
 `similar_inference_nomination` was a phase; `enrichment_scan` and

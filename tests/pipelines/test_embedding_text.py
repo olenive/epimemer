@@ -32,9 +32,6 @@ NON_NODE_EMBED_ARGUMENTS = {
     "[label for (label, _) in keys]",
     # `semantic_similarity`: raw passage text, embedded before any node exists.
     "texts",
-    # The split sweep in `tools.py`: the facts and inferences gathered under a
-    # topic, scored for internal variance. Claims carry no description.
-    "material",
 }
 
 

@@ -14,11 +14,13 @@ The guarantee these pin hardest is the one `_run_net` already makes — watching
 a pipeline must not change what it computes.
 """
 
+import asyncio
+
 import pytest
 
 from epimemer.core.types import Fact, Topic
 from epimemer.embeddings.mock import MockEmbeddingProvider
-from epimemer.mcp.tools import reflect
+from epimemer.mcp.tools import REFLECT_PHASES, reflect
 from epimemer.visualization.event_bus import create_event_bus
 from epimemer.visualization.events import (
     PipelineCompleted,
@@ -28,6 +30,7 @@ from epimemer.visualization.events import (
     TransitionCompleted,
     TransitionFired,
 )
+from epimemer.visualization.phase_events import phase_pipeline
 
 
 @pytest.fixture
@@ -158,6 +161,68 @@ class TestEmission:
         assert "consolidation exploded" in received[-1].error
         # The phase whose body raised is named, the way a net names its transition.
         assert received[-1].transition_name == "topic_consolidation"
+        assert received[-1].transitions_fired == REFLECT_PHASES.index("topic_consolidation")
+        assert not any(isinstance(e, PipelineCompleted) for e in received)
+
+
+class TestEarlyExit:
+    @pytest.mark.parametrize(
+        ("only", "planned"),
+        [(["temporal_contradictions"], []), (["pending_review"], ["pending_review"])],
+    )
+    async def test_no_phases_run(self, storage, embedding_provider, bus, only, planned):
+        received = _recorder(bus)
+        await reflect(storage, embedding_provider, event_bus=bus, only=only, budget_seconds=0)
+
+        assert [type(e) for e in received] == [PipelineStarted, PipelineCompleted]
+        assert received[0].transition_names == planned
+        assert received[-1].transitions_fired == 0
+
+    async def test_budget_cut_counts_only_completed_phases(self, bus):
+        received = _recorder(bus)
+        planned = ("pending_review", "archival_nomination", "split_detection")
+        async with phase_pipeline(bus, "reflect", planned) as phase:
+            await phase("pending_review", lambda: asyncio.sleep(0))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(phase("archival_nomination", asyncio.Event().wait), 0.05)
+
+        assert [e.transition_name for e in received if isinstance(e, TransitionFired)] == [
+            "pending_review",
+            "archival_nomination",
+        ]
+        assert isinstance(received[-1], PipelineCompleted)
+        assert received[-1].transitions_fired == 1
+        assert not any(isinstance(e, PipelineFailed) for e in received)
+
+    @pytest.mark.parametrize(
+        "cancel_at", [PipelineStarted, TransitionFired, pytest.param(None, id="work")]
+    )
+    async def test_external_cancellation_closes_the_run_and_propagates(self, bus, cancel_at):
+        received = _recorder(bus)
+        entered = asyncio.Event()
+
+        async def block(event=None):
+            entered.set()
+            await asyncio.Event().wait()
+
+        if cancel_at is not None:
+            bus.subscribe(cancel_at, handler=block)
+
+        async def run():
+            async with phase_pipeline(bus, "reflect", ("pending_review",)) as phase:
+                await phase("pending_review", block)
+
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert isinstance(received[-1], PipelineFailed)
+        assert received[-1].error
+        assert received[-1].transition_name == (
+            None if cancel_at is PipelineStarted else "pending_review"
+        )
         assert received[-1].transitions_fired == 0
         assert not any(isinstance(e, PipelineCompleted) for e in received)
 

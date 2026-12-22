@@ -117,6 +117,7 @@ NOT_AGENT_SETTABLE: dict[tuple[str, str], str] = {
     "resolves the per-graph override from it; an agent choosing its own "
     "advisory policy is a gate it can open",
     ("record_contradiction", "warning_policy"): "as merge_inferences",
+    ("reflect", "budget_seconds"): "the server reserves part of its timeout for the response",
     ("reflect", "progress"): "the server tracks each call's phases for its timeout message",
     (
         "reflect",
