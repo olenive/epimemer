@@ -257,6 +257,11 @@ off.
 
 - After ingesting several documents, when asked to consolidate, or
   periodically in long sessions.
+- Tidy a graph with `reflect` and `review`. Use `search` to answer questions
+  and `find_nodes` and `topic_tree` to trace sources and navigate. Never read
+  the whole graph to replace `reflect`. If it fails or times out, stop and
+  tell the user. If it returns a partial result, act on the nominations it
+  returned.
 - **Every nomination wants an answer, and an unanswered one comes back on
   every reflect.** `reflect` describes the lists it returns, and the
   parameters of `apply_reflection` describe the answer each one takes.
@@ -308,7 +313,8 @@ off.
 Trivial knowledge is the counterpart to *wrong* knowledge, and the same loop
 handles it: nomination proposes, you judge, the **user approves**. The
 `archivals`, `retained`, `deferred` and `judgments` parameters of
-`apply_reflection` describe each answer.
+`apply_reflection` describe each answer. Only `reflect` can nominate nodes for
+archival, so if it fails, archival waits.
 
 - Each nominee carries a `reason`: `evidence_stale` (an inference whose basis
   changed), `never_retrieved` (an active node, other than an inference, that

@@ -68,6 +68,9 @@ class TestTheChokePoint:
         payload = await _run(_ctx(timeout_seconds=_SLEEP_SECONDS), _hangs)
 
         assert "timed out" in payload["error"]
+        assert "EPIMEMER_TOOL_TIMEOUT_SECONDS" in payload["error"]
+        assert "tool_timeout_seconds" in payload["error"]
+        assert "Tell the user" in payload["error"]
         assert payload["_meta"]["latency_ms"] >= _AT_LEAST_MS
 
 

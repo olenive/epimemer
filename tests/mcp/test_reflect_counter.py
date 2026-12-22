@@ -233,8 +233,30 @@ async def test_a_timed_out_reflect_moves_neither_number(config, monkeypatch):
         text = await _reflect(server)
 
     assert "timed out" in text
+    assert "No phase was running" in text
     assert await storage.get_reflect_round() == 0
     assert await storage.get_reflect_counter() == 1
+
+
+async def test_reflect_timeout_reports_the_interrupted_phase(config, monkeypatch):
+    import asyncio
+
+    from epimemer.mcp import tools
+
+    storage = InMemoryStorage(database=ROUNDS_GRAPH)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.1})
+
+    async def stalled_review(storage):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(tools, "gather_pending_review", stalled_review)
+    async with _session(storage, config) as server:
+        error = json.loads(await _reflect(server))["error"]
+
+    finished = tools.REFLECT_PHASES.index("pending_review")
+    assert "pending_review" in error
+    assert f"{finished} of {len(tools.REFLECT_PHASES)} phases finished" in error
+    assert "find_nodes" in error and "topic_tree" in error and "repeated searches" in error
 
 
 async def test_a_failed_completion_moves_neither_number(config, monkeypatch):

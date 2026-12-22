@@ -522,6 +522,7 @@ async def _run_with_timeout(
     output_summary_fn: Callable[[dict, ResponseMeta], str],
     waits_for_user: bool = False,
     expected_graph: str | None = None,
+    on_timeout: Callable[[], str] | None = None,
 ) -> str:
     """Run a tool coroutine with timeout, logging, and error handling.
 
@@ -592,7 +593,13 @@ async def _run_with_timeout(
         return response_text
     except TimeoutError:
         latency = _elapsed_ms(start)
-        error_msg = f"{tool_name} timed out after {timeout}s"
+        error_msg = (
+            f"{tool_name} timed out after {timeout}s. The user can raise the limit with "
+            "`EPIMEMER_TOOL_TIMEOUT_SECONDS` or `tool_timeout_seconds` in their settings file. "
+            "Tell the user."
+        )
+        if on_timeout is not None:
+            error_msg += " " + on_timeout()
         _tool_logger.error(error_msg)
         meta = ResponseMeta(latency_ms=latency)
         _log(tool_name, input_summary, "TIMEOUT", meta, error=error_msg)
@@ -2156,22 +2163,37 @@ async def memory_reflect(
 
     Review the candidates and call apply_reflection with your decisions.
 
-    For large graphs, consider delegating this to a subagent so analysis
-    and decision-making don't consume your main conversation context.
+    On a large graph the response is long. A subagent can judge the nominations
+    this call returned, which keeps the decisions out of your main context.
+    If this call fails, tell the user. Never ask a subagent to do the work
+    of `reflect` in its place.
 
     Args:
         similarity_threshold: Cosine similarity threshold for finding similar pairs.
         relation_similarity_threshold: Similarity bar for proposing relationship-
             label consolidations.
-        max_nominations: Most entries returned in any one pair list. The pair
-            lists are quadratic in the graph; this bounds the response.
+        max_nominations: Most entries returned in any one pair list. This only
+            shortens the response. It saves no analysis time, so a lower
+            number does not make a slow reflect faster.
         expected_graph: Required: the graph you mean. The call is refused when another
             graph is active.
     """
     deps = ctx.lifespan_context
+    progress = tools.ReflectProgress()
+
+    def _on_timeout() -> str:
+        running = (
+            f"`{progress.running}` was running." if progress.running else "No phase was running."
+        )
+        return (
+            f"{running} {progress.finished} of {len(tools.REFLECT_PHASES)} phases finished. "
+            "Do not read the graph through with `find_nodes`, `topic_tree` or repeated "
+            "searches in place of this call."
+        )
 
     async def _do() -> tuple[dict, ResponseMeta]:
         result, meta = await tools.reflect(
+            progress=progress,
             storage=deps["storage"],
             embedding_provider=deps["embedding_provider"],
             similarity_threshold=similarity_threshold,
@@ -2205,6 +2227,7 @@ async def memory_reflect(
             + (f" truncated={','.join(r['truncated'])}" if r["truncated"] else "")
         ),
         expected_graph=expected_graph,
+        on_timeout=_on_timeout,
     )
 
 
@@ -3071,6 +3094,8 @@ async def memory_topic_tree(
     how a broad topic was split. Each entry carries the `metacontexts` its
     topic stands in.
 
+    Use this for provenance and navigation. Use `reflect` to audit or tidy a graph.
+
     Args:
         topic_id: The topic to centre the tree on.
         depth: Levels of subtopics to descend (default 2; 1 is direct
@@ -3218,6 +3243,8 @@ async def memory_find_nodes(
     from that document; find_nodes(tagged_with_topic="billing") returns nodes
     about billing. Every returned node carries its `metacontexts` label. Give
     exactly one of `sourced_from`, `tagged_with_topic` and `variants_in`.
+
+    Use this for provenance and navigation. Use `reflect` to audit or tidy a graph.
 
     Args:
         sourced_from: A document id or its `source` name: return the nodes

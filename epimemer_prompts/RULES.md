@@ -22,6 +22,9 @@ work at hand before nontrivial memory work.
   `the-real` for real-world claims, and a mixed document is two calls.
 - Omit `confidence` and `claim_kind` rather than guess; give a one-line
   `confidence_basis` with any confidence you do supply.
+- Tidy graphs with `reflect` and `review`. Use `search` for questions.
+  Use `find_nodes` and `topic_tree` for provenance and navigation only.
+  Never read a graph through. If `reflect` fails or times out, stop and tell the user.
 - Answer every nomination reflect puts to you, the ones you decline included:
   an unanswered one comes back on every reflect. `apply_reflection` records a
   decline (`similarities`, `relation_verdicts`, `retained`, `deferred`,

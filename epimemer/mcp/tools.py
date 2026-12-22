@@ -4726,6 +4726,11 @@ async def configure_warnings(
 # --- Reflect (analysis — no LLM) ---
 
 
+class ReflectProgress(BaseModel):
+    running: str | None = None
+    finished: int = 0
+
+
 # The phases `reflect` reports to the visualization strip, in execution order.
 # Named here so the topology and the calls below cannot drift apart.
 REFLECT_PHASES = (
@@ -4812,6 +4817,7 @@ async def reflect(
     similarity_threshold: float = 0.85,
     relation_similarity_threshold: float = 0.9,
     max_nominations: int = MAX_NOMINATIONS,
+    progress: ReflectProgress | None = None,
     warning_policy: WarningPolicy | None = None,
     event_bus: InProcessEventBus | None = None,
     deferral_defaults: DeferralSettings | None = None,
@@ -5140,7 +5146,16 @@ async def reflect(
     # to watch, but it is plain functions rather than a Petri net — so it
     # declares a synthetic linear topology and fires it by hand. Without a bus
     # `phase` is a bare await, so watching cannot change what is computed.
-    async with phase_pipeline(event_bus, "reflect", REFLECT_PHASES) as phase:
+    progress = progress or ReflectProgress()
+    async with phase_pipeline(event_bus, "reflect", REFLECT_PHASES) as run_phase:
+
+        async def phase(name, work, *, tokens):
+            progress.running = name
+            rows = await run_phase(name, work, tokens=tokens)
+            progress.finished += 1
+            progress.running = None
+            return rows
+
         similar_pairs = await phase("topic_consolidation", _consolidation, tokens=len)
         split_candidates = await phase("split_detection", _splits, tokens=len)
         enrichment_candidates = await phase("enrichment_scan", _enrichment, tokens=len)
