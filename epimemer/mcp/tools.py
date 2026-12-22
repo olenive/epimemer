@@ -43,6 +43,7 @@ from epimemer.core.seat import (
 from epimemer.core.temporal import IntervalBasis, ValidityInterval, ValidityVerdict
 from epimemer.core.types import (
     BASE_METACONTEXT_ID,
+    MERGE_UNDO_KEY,
     NOMINATED_STATUSES,
     QUARANTINE_METACONTEXT_ID,
     REOPENED_VERDICT,
@@ -108,6 +109,7 @@ from epimemer.core.types import (
     supersession_kind,
     timepoint_kind,
     with_description,
+    with_merge_undo,
 )
 from epimemer.embeddings.protocol import EmbeddingProvider
 from epimemer.mcp import staleness
@@ -2651,7 +2653,7 @@ async def search(
 
     nodes_data = []
     for node in nodes:
-        node_dict = _node_to_dict(node)
+        node_dict = _node_for_read(node)
         # How this node was reached. Metacontext-scoping can hand back a node the
         # final run did not rank, so the label falls back to `expanded` rather
         # than being omitted — every returned node says something about itself.
@@ -2801,7 +2803,7 @@ async def graph_as_of(
 
     result = {
         "at": at.isoformat(),
-        "nodes": [_node_to_dict(n) for n in nodes],
+        "nodes": [_node_for_read(n) for n in nodes],
     }
     meta = ResponseMeta(
         nodes_returned=len(nodes),
@@ -2846,7 +2848,7 @@ async def query_changes(
 
         changes = []
         for node in changed:
-            node_dict = _node_to_dict(node)
+            node_dict = _node_for_read(node)
             node_dict["events"] = [
                 e.model_dump(mode="json") for e in events_in_window(node, start, end)
             ]
@@ -3111,7 +3113,7 @@ async def _found_nodes(
     labels_by_node = await _metacontext_labels_for([n.id for n in [*nodes, *bases]], storage)
 
     def entry(position: int, node: EpistemicNode) -> dict:
-        found = _node_to_dict(node) | (
+        found = _node_for_read(node) | (
             {"metacontexts": labels_by_node[node.id]} if labels_by_node[node.id] else {}
         )
         if bases:
@@ -7445,7 +7447,7 @@ async def query_graph(
     labels_by_node = await _metacontext_labels_for([n.id for n in nodes], storage)
     nodes_data = []
     for node in nodes:
-        node_dict = _node_to_dict(node)
+        node_dict = _node_for_read(node)
         if labels_by_node[node.id]:
             node_dict["metacontexts"] = labels_by_node[node.id]
         if node.id in review_by_node:
@@ -7658,6 +7660,13 @@ async def _reactivation(
 
 
 # --- Helpers ---
+
+
+def _node_for_read(node: EpistemicNode) -> dict:
+    """Keep merge lineage visible without serializing the edges needed for reversal."""
+    if MERGE_UNDO_KEY in node.metadata:
+        node = node.model_copy(update={"metadata": with_merge_undo(node.metadata, None)})
+    return _node_to_dict(node)
 
 
 def _node_to_dict(node: EpistemicNode) -> dict:

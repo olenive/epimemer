@@ -365,6 +365,7 @@ def _log(
     input_summary: str,
     output_summary: str,
     meta: ResponseMeta,
+    response_text: str,
     error: str | None = None,
 ) -> None:
     """Emit a structured log entry for a tool call."""
@@ -376,6 +377,7 @@ def _log(
             output_summary=output_summary,
             latency_ms=meta.latency_ms,
             nodes_touched=meta.nodes_returned,
+            response_chars=len(response_text),
             error=error,
         )
     )
@@ -588,9 +590,10 @@ async def _run_with_timeout(
                 async with asyncio.timeout(timeout) as deadline:
                     result, meta = await coro()
         latency = _elapsed_ms(start)
-        _log(tool_name, input_summary, summarise(result, meta), meta)
+        summary = summarise(result, meta)
         response_text = _build_response(result, meta, latency, stale)
         await _record_response(deps, tool_name, input_summary, response_text, meta)
+        _log(tool_name, input_summary, summary, meta, response_text)
         return response_text
     except Exception as e:
         latency = _elapsed_ms(start)
@@ -598,8 +601,9 @@ async def _run_with_timeout(
         if not (isinstance(e, TimeoutError) and deadline is not None and deadline.expired()):
             _tool_logger.exception(f"{tool_name} failed: {e}")
             meta = ResponseMeta(latency_ms=latency)
-            _log(tool_name, input_summary, "ERROR", meta, error=str(e))
-            return _error_response(str(e), latency, stale)
+            response_text = _error_response(str(e), latency, stale)
+            _log(tool_name, input_summary, "ERROR", meta, response_text, error=str(e))
+            return response_text
         error_msg = (
             f"{tool_name} timed out after {timeout}s. The user can raise the limit with "
             "`EPIMEMER_TOOL_TIMEOUT_SECONDS` or `tool_timeout_seconds` in their settings file. "
@@ -610,8 +614,9 @@ async def _run_with_timeout(
             latency = _elapsed_ms(start)
         _tool_logger.error(error_msg)
         meta = ResponseMeta(latency_ms=latency)
-        _log(tool_name, input_summary, "TIMEOUT", meta, error=error_msg)
-        return _error_response(error_msg, latency, stale)
+        response_text = _error_response(error_msg, latency, stale)
+        _log(tool_name, input_summary, "TIMEOUT", meta, response_text, error=error_msg)
+        return response_text
 
 
 # --- Tools ---
@@ -4975,8 +4980,16 @@ async def _judge_for_write(
 
     def refuse(error: str) -> tuple[None, str]:
         latency = _elapsed_ms(start)
-        _log(tool_name, gate_input, "REFUSED", ResponseMeta(latency_ms=latency), error=error)
-        return None, _error_response(error, latency, _stale_warning(deps))
+        response = _error_response(error, latency, _stale_warning(deps))
+        _log(
+            tool_name,
+            gate_input,
+            "REFUSED",
+            ResponseMeta(latency_ms=latency),
+            response,
+            error=error,
+        )
+        return None, response
 
     mismatch = tools.wrong_graph(deps["storage"], expected_graph)
     if mismatch is not None:
@@ -4984,7 +4997,7 @@ async def _judge_for_write(
         response = _build_response(result, meta, _elapsed_ms(start), _stale_warning(deps))
         # Logged and recorded as the boundary does its own wrong-graph refusal,
         # so the same refusal reads the same from a write as from a read.
-        _log(tool_name, gate_input, _wrong_graph_summary(result, meta), meta)
+        _log(tool_name, gate_input, _wrong_graph_summary(result, meta), meta, response)
         await _record_response(deps, tool_name, gate_input, response, meta)
         return None, response
     if judge_token is None:

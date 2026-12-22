@@ -386,11 +386,12 @@ class TestARefusedWriteIsInTheToolLog:
         (record,) = records_of(ctx.lifespan_context["retrievals"])
         assert record.tool == "epimemer.segment"
         assert record.response_text == refused
+        assert entry["response_chars"] == len(refused)
 
     async def test_a_token_this_session_never_issued(self, storage, config, tool_log):
         from epimemer.mcp.server import _judge_for_write
 
-        await _judge_for_write(
+        _, refused = await _judge_for_write(
             self._Ctx(storage, config),
             storage.current_database,
             judge_token="not-a-token",
@@ -402,6 +403,7 @@ class TestARefusedWriteIsInTheToolLog:
         assert entry["input_summary"] == "judge_token=given"
         assert "judge_token is not one this session issued" in entry["error"]
         assert "not-a-token" not in json.dumps(entry)
+        assert entry["response_chars"] == len(refused)
 
     async def test_a_graph_that_requires_a_judge(self, storage, config, tool_log):
         from epimemer.mcp.server import _judge_for_write

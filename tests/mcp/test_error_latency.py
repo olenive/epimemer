@@ -108,3 +108,34 @@ class TestAWriteRefusedBeforeItRan:
         payload = json.loads(refused)
         assert payload["result"]["expected_graph"] == "another-graph"
         assert payload["_meta"]["latency_ms"] >= _AT_LEAST_MS
+
+
+async def test_log_counts_characters_in_the_final_response(monkeypatch):
+    entries = []
+    monkeypatch.setattr(server, "log_tool_call", entries.append)
+    ctx = _ctx(timeout_seconds=0.1)
+    ctx.lifespan_context["read_installed_version"] = lambda: "new"
+
+    async def succeed():
+        return {"text": "Résumé 🦊"}, ResponseMeta()
+
+    async def fail():
+        raise ValueError("unavailable")
+
+    async def stall():
+        await asyncio.sleep(10)
+
+    for work, graph in (
+        (succeed, "default"),
+        (fail, "default"),
+        (stall, "default"),
+        (succeed, "other"),
+    ):
+        text = await server._run_with_timeout(
+            "epimemer.search", work, ctx, "", lambda result, meta: "", expected_graph=graph
+        )
+        if work is succeed and graph == "default":
+            assert len(text) < len(text.encode())
+            assert "Résumé" in text
+        assert entries[-1].response_chars == len(text)
+    assert len(entries) == 4

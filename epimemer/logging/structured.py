@@ -20,6 +20,7 @@ class ToolInvocationLog(BaseModel):
     output_summary: str = ""
     latency_ms: float = 0.0
     nodes_touched: int = 0
+    response_chars: int = 0
     error: str | None = None
 
 
@@ -29,6 +30,7 @@ class JSONFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         entry = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "process_id": record.process,
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),

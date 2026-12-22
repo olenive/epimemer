@@ -41,8 +41,11 @@ class TestJSONFormatter:
             exc_info=None,
         )
         record.structured_data = {"tool": "epimemer.ingest", "latency_ms": 42.5}
+        # Two servers opening the same graph can share a log file.
+        record.process = 12345
         output = formatter.format(record)
         parsed = json.loads(output)
+        assert parsed["process_id"] == 12345
         assert parsed["data"]["tool"] == "epimemer.ingest"
         assert parsed["data"]["latency_ms"] == 42.5
 
