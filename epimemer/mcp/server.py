@@ -274,7 +274,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[dict]:
                 default_reflect_threshold=config.reflect_threshold,
                 default_warning_policy=config.warning_policy,
                 records=lambda: [
-                    json.loads(record.model_dump_json()) for record in records_of(retrievals)
+                    record.model_dump(mode="json") for record in records_of(retrievals)
                 ],
             )
             logger.info(
@@ -423,7 +423,13 @@ _tool_logger = logging.getLogger("epimemer.mcp.tools")
 
 
 async def _record_response(
-    deps: dict, tool_name: str, input_summary: str, response_text: str, meta: ResponseMeta
+    deps: dict,
+    tool_name: str,
+    input_summary: str,
+    response_text: str,
+    meta: ResponseMeta,
+    *,
+    graph: str | None = None,
 ) -> None:
     """Keep what this call handed the agent (`RETRIEVAL_PROVENANCE.md` §3).
 
@@ -441,7 +447,7 @@ async def _record_response(
         record_id=next_record_id(deps["retrievals"]),
         tool=tool_name,
         query=input_summary,
-        graph=deps["storage"].current_database,
+        graph=deps["storage"].current_database if graph is None else graph,
         retrieved=meta.retrieved,
         response_text=response_text,
     )
@@ -460,7 +466,7 @@ async def _record_response(
     await bus.publish(
         RetrievalRecorded(
             graph=record.graph,
-            record=json.loads(exposed.model_dump_json()),
+            record=exposed.model_dump(mode="json"),
         )
     )
 
@@ -616,7 +622,7 @@ async def _run_with_timeout(
                 state["reads"].append((time.monotonic(), reservation))
             reservation = 0
 
-    async def withhold(latency: float) -> str:
+    async def withhold(latency: float, graph_name: str) -> str:
         # Record only what the agent receives, including an empty set of node IDs.
         refusal = read_budget.oversized_reply(
             tool_name,
@@ -627,12 +633,13 @@ async def _run_with_timeout(
         )
         empty = ResponseMeta(retrieved=[])
         text = _build_response(refusal, empty, latency, stale)
-        await _record_response(deps, tool_name, input_summary, text, empty)
+        await _record_response(deps, tool_name, input_summary, text, empty, graph=graph_name)
         _log(tool_name, input_summary, "read budget exceeded", empty, text)
         return text
 
     try:
         async with _graph_turn(deps, tool_name, waits_for_user):
+            graph_name = deps["storage"].current_database
             mismatch = (
                 None
                 if tool_name in NAMES_ITS_OWN_GRAPH
@@ -678,9 +685,12 @@ async def _run_with_timeout(
                         # The reply size is fixed before stamping. Include the
                         # time spent on those writes in the log.
                         meta.latency_ms = _elapsed_ms(start)
+            graph_name = deps["storage"].current_database
         if response_text is None:
-            return await withhold(latency)
-        await _record_response(deps, tool_name, input_summary, response_text, meta)
+            return await withhold(latency, graph_name)
+        await _record_response(
+            deps, tool_name, input_summary, response_text, meta, graph=graph_name
+        )
         _log(tool_name, input_summary, summary, meta, response_text)
         settle(sent=True)
         return response_text
@@ -708,7 +718,24 @@ async def _run_with_timeout(
             {"error": error_msg}, lambda body: _error_response(body, latency, stale)
         )
         if response_text is None:
-            return await withhold(latency)
+            # Keep the error shape and error log without writing a retrieval
+            # record or returning an unbounded error body past the read limit.
+            refusal = read_budget.oversized_reply(
+                tool_name,
+                state["reads"],
+                limits,
+                now=time.monotonic(),
+                reserved=state["reserved_chars"],
+            )
+            short_error = (
+                f"{tool_name} timed out after {timeout}s and the full error exceeded "
+                "the graph read limit."
+                if summary == "TIMEOUT"
+                else f"{tool_name} failed and the error message exceeded the graph read limit."
+            )
+            response_text = _error_response({"error": short_error, **refusal}, latency, stale)
+            _log(tool_name, input_summary, summary, meta, response_text, error=error_msg)
+            return response_text
         _log(tool_name, input_summary, summary, meta, response_text, error=error_msg)
         settle(sent=True)
         return response_text
@@ -2312,11 +2339,16 @@ async def memory_reflect(
             async with asyncio.timeout(min(1.0, deps["config"].tool_timeout_seconds)):
                 async with _graph_turn(deps, "epimemer.reflect", False):
                     if tools.wrong_graph(deps["storage"], expected_graph) is None:
+                        unreached = tuple(
+                            key
+                            for key in progress.planned[progress.finished :]
+                            if key in progress.selected
+                        )
                         await deps["storage"].set_last_reflect_attempt(
                             ReflectAttempt(
                                 outcome="timed_out",
                                 at=datetime.now(UTC),
-                                not_reached=progress.planned[progress.finished :],
+                                not_reached=unreached,
                             )
                         )
         except Exception:
@@ -2359,11 +2391,14 @@ async def memory_reflect(
             try:
                 async with asyncio.timeout_at(min(history_deadline, loop.time() + 1.0)):
                     result["stores_since_last_reflect"] = await storage.get_reflect_counter()
+                    prior = await storage.get_last_reflect_attempt()
                     await storage.set_last_reflect_attempt(
-                        ReflectAttempt(
-                            outcome="partial" if result["partial"] else "completed",
-                            at=datetime.now(UTC),
-                            not_reached=tuple(result["not_reached"]),
+                        tools.next_reflect_attempt(
+                            prior,
+                            only=only,
+                            partial=result["partial"],
+                            not_reached=result["not_reached"],
+                            now=datetime.now(UTC),
                         )
                     )
             except Exception:
@@ -5115,7 +5150,9 @@ async def _judge_for_write(
         # Logged and recorded as the boundary does its own wrong-graph refusal,
         # so the same refusal reads the same from a write as from a read.
         _log(tool_name, gate_input, _wrong_graph_summary(result, meta), meta, response)
-        await _record_response(deps, tool_name, gate_input, response, meta)
+        await _record_response(
+            deps, tool_name, gate_input, response, meta, graph=result["active_graph"]
+        )
         return None, response
     if judge_token is None:
         stored = await _judge_state(ctx)

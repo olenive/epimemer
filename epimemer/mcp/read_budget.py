@@ -92,6 +92,52 @@ def _active(reads: Reads, limits: ReadLimits, now: float) -> Reads:
     return [read for read in reads if read[0] + limits.window_seconds > now]
 
 
+def _wait_seconds(at: float, window_seconds: int, now: float) -> int:
+    """Whole seconds from `now` until an entry stamped `at` leaves the window."""
+    wait = max(1, math.ceil(window_seconds - (now - at)))
+    while at + window_seconds > now + wait:
+        if now + (wait + 1) == now + wait:
+            break
+        wait += 1
+    while wait > 1 and at + window_seconds <= now + (wait - 1):
+        wait -= 1
+    return wait
+
+
+def _warning_threshold(limits: ReadLimits) -> int:
+    """Keep the halfway warning for small budgets and warn by 50,000 for larger ones."""
+    return min(50_000, (limits.chars + 1) // 2)
+
+
+def _empty_room_limit(limits: ReadLimits, render_empty: Callable[[dict], str] | None) -> int:
+    """Largest `occupied` count where an empty reply still fits, or -1 if none."""
+    if render_empty is None:
+        return limits.chars - 1
+    # A few hundred characters left can be too little for the required
+    # warning alone. Compute the threshold once before checking active reads.
+    base_len = len(render_empty({}))
+    threshold = _warning_threshold(limits)
+    unwarned_max = threshold - 1 - base_len
+    warn_full = len(render_empty(_warn({}, limits.chars, limits)))
+    candidates = [unwarned_max, min(limits.chars - 1, limits.chars - warn_full)]
+    if limits.chars >= 10:
+        # When `limits.chars` sits just above a power of ten, a warned reply with
+        # one fewer digit in `used` is two characters shorter and can fit one
+        # character higher.
+        lower_bound = 10 ** (len(str(limits.chars)) - 1) - 1
+        if lower_bound >= threshold:
+            warn_lower = len(render_empty(_warn({}, lower_bound, limits)))
+            cand = min(limits.chars - 1, lower_bound - warn_lower)
+            if cand >= 0 and _fit({}, render_empty, limits, cand) is not None:
+                candidates.append(cand)
+    best = max(candidates)
+    if best < 0:
+        return -1
+    if _fit({}, render_empty, limits, best) is None:
+        return unwarned_max if unwarned_max >= 0 else -1
+    return best
+
+
 def read_refusal(
     tool: str,
     reads: Reads,
@@ -106,15 +152,9 @@ def read_refusal(
         return None
     active = _active(reads, limits, now)
     used = sum(size for _, size in active)
+    max_occupied = _empty_room_limit(limits, render_empty)
 
-    def room(occupied: int) -> bool:
-        if occupied >= limits.chars:
-            return False
-        # A few hundred characters left can be too little for the required
-        # warning alone. Check an empty success before running the query.
-        return render_empty is None or _fit({}, render_empty, limits, occupied) is not None
-
-    if room(used + reserved):
+    if used + reserved <= max_occupied:
         return None
 
     # Pending replies have no expiry until delivery. Do not promise a time
@@ -123,13 +163,21 @@ def read_refusal(
     remaining = used
     for at, size in active:
         remaining -= size
-        if room(remaining + reserved):
-            wait = math.ceil(at + limits.window_seconds - now)
+        if remaining + reserved <= max_occupied:
+            wait = _wait_seconds(at, limits.window_seconds, now)
             break
-    if wait is not None:
+    if wait is not None and reserved:
+        guidance = (
+            f"Another graph read is still in progress ({reserved} characters reserved). "
+            f"More space becomes available in {wait} seconds."
+        )
+    elif wait is not None:
         guidance = f"More space becomes available in {wait} seconds."
     elif reserved:
-        guidance = "Another graph read is still in progress. Wait for it to finish."
+        guidance = (
+            f"Another graph read is still in progress ({reserved} characters reserved). "
+            "Wait for it to finish."
+        )
     else:
         guidance = "The limit is too small for even an empty reply."
     return {
@@ -160,7 +208,7 @@ def oversized_reply(
     if reserved:
         guidance += " Another graph read is still in progress. Wait for it to finish."
     elif active:
-        wait = math.ceil(active[0][0] + limits.window_seconds - now)
+        wait = _wait_seconds(active[0][0], limits.window_seconds, now)
         retry = {"retry_after_seconds": wait}
         guidance += f" More space becomes available in {wait} seconds."
     return {
@@ -172,7 +220,7 @@ def oversized_reply(
             f"Use `reflect` to tidy the graph.{guidance}"
         ),
         "notify_user": True,
-        "remaining_chars": limits.chars - used - reserved,
+        "remaining_chars": max(0, limits.chars - used - reserved),
         **retry,
     }
 
@@ -223,7 +271,7 @@ def _fit(
     used = previous + len(text)
     if used > limits.chars:
         return None
-    if 2 * used >= limits.chars:
+    if used >= _warning_threshold(limits):
         # The warning gives the total including itself. With a fixed JSON
         # envelope its length changes only when the total gains another digit.
         while True:

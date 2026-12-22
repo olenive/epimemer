@@ -28,6 +28,7 @@ against it is a separate piece of work.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel
@@ -89,7 +90,7 @@ _NOT_A_NUMBER_AFTER = r"(?!\d)(?![.\-/]\d)"
 
 def _year_group(name: str) -> str:
     """A four-digit year captured as `name`, guarded against longer numbers."""
-    return rf"{_NOT_A_NUMBER_BEFORE}(?P<{name}>[12]\d{{3}}){_NOT_A_NUMBER_AFTER}"
+    return rf"(?<!\w){_NOT_A_NUMBER_BEFORE}(?P<{name}>[12][0-9]{{3}}){_NOT_A_NUMBER_AFTER}(?!\w)"
 
 
 def _utc(year: int, month: int = 1, day: int = 1) -> datetime:
@@ -241,42 +242,44 @@ def _named_period(m: re.Match) -> TemporalExpression | None:
 _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
     (
         re.compile(
-            rf"(?P<expr>(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<month>{_MONTH_NAMES})"
-            rf"\s+{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
+            rf"(?<![\w.\-/])(?P<expr>(?P<d>[0-9]{{1,2}})(?:st|nd|rd|th)?\s+(?P<month>{_MONTH_NAMES})"
+            rf"\s+{_NOT_A_NUMBER_BEFORE}(?P<y>[0-9]{{4}}){_NOT_A_NUMBER_AFTER}(?!\w))",
             re.IGNORECASE,
         ),
         _named_day,
     ),
     (
         re.compile(
-            rf"(?P<expr>(?P<month>{_MONTH_NAMES})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+"
-            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
+            rf"(?<!\w)(?P<expr>(?P<month>{_MONTH_NAMES})\s+(?P<d>[0-9]{{1,2}})(?:st|nd|rd|th)?,?\s+"
+            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>[0-9]{{4}}){_NOT_A_NUMBER_AFTER}(?!\w))",
             re.IGNORECASE,
         ),
         _named_day,
     ),
     (
         re.compile(
-            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}})-(?P<m>\d{{2}})-(?P<d>\d{{2}})"
+            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>[0-9]{{4}})-(?P<m>[0-9]{{2}})-(?P<d>[0-9]{{2}})"
             rf"{_NOT_A_NUMBER_AFTER}"
         ),
         _iso_day,
     ),
     (
-        re.compile(rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}})-(?P<m>\d{{2}}){_NOT_A_NUMBER_AFTER}"),
+        re.compile(
+            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>[0-9]{{4}})-(?P<m>[0-9]{{2}}){_NOT_A_NUMBER_AFTER}"
+        ),
         _iso_month,
     ),
     (
         re.compile(
-            rf"(?P<expr>(?P<month>{_MONTH_NAMES})\s+"
-            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>\d{{4}}){_NOT_A_NUMBER_AFTER})",
+            rf"(?<!\w)(?P<expr>(?P<month>{_MONTH_NAMES})\s+"
+            rf"{_NOT_A_NUMBER_BEFORE}(?P<y>[0-9]{{4}}){_NOT_A_NUMBER_AFTER}(?!\w))",
             re.IGNORECASE,
         ),
         _named_month,
     ),
     (
         re.compile(
-            rf"(?P<expr>(?:from|between)\s+{_year_group('first')}"
+            rf"(?<!\w)(?P<expr>(?:from|between)\s+{_year_group('first')}"
             rf"\s+(?:to|and)\s+{_year_group('last')})",
             re.IGNORECASE,
         ),
@@ -284,19 +287,23 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
     ),
     (
         re.compile(
-            rf"(?P<expr>{_NOT_A_NUMBER_BEFORE}(?P<first>[12]\d{{3}})\s*[–—]\s*"
-            rf"(?P<last>[12]\d{{3}}){_NOT_A_NUMBER_AFTER})"
+            rf"(?<!\w)(?P<expr>{_NOT_A_NUMBER_BEFORE}(?P<first>[12][0-9]{{3}})\s*[–—]\s*"
+            rf"(?P<last>[12][0-9]{{3}}){_NOT_A_NUMBER_AFTER}(?!\w))"
         ),
         _year_range,
     ),
     (
         re.compile(
-            rf"(?P<expr>{_NOT_A_NUMBER_BEFORE}(?P<decade>[12]\d{{2}}0)s){_NOT_A_NUMBER_AFTER}"
+            rf"(?<!\w)(?P<expr>{_NOT_A_NUMBER_BEFORE}(?P<decade>[12][0-9]{{2}}0)s)"
+            rf"{_NOT_A_NUMBER_AFTER}(?!\w)"
         ),
         _decade,
     ),
     (
-        re.compile(r"(?P<expr>(?P<century>\d{1,2})(?:st|nd|rd|th)\s+century)", re.IGNORECASE),
+        re.compile(
+            r"(?<!\w)(?P<expr>(?P<century>[0-9]{1,2})(?:st|nd|rd|th)\s+century)(?!\w)",
+            re.IGNORECASE,
+        ),
         _century,
     ),
     (
@@ -323,7 +330,6 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
             r"\b(?:recently|nowadays|long ago|(?:centuries|decades|years) ago|"
             r"in (?:the past|the future|antiquity|ancient times)|"
             r"(?:later|earlier) (?:that|the following) (?:year|month|week|day)|"
-            r"(?:later|earlier) that (?:year|month|week|day)|"
             r"the following (?:year|month|week|day))\b",
             re.IGNORECASE,
         ),
@@ -332,13 +338,26 @@ _PATTERNS: tuple[tuple[re.Pattern, object], ...] = (
 )
 
 
+def _overlaps_claimed(
+    claimed: list[tuple[int, int]],
+    span: tuple[int, int],
+) -> tuple[bool, int]:
+    """Check whether `span` overlaps any interval in sorted disjoint `claimed`."""
+    idx = bisect_left(claimed, span)
+    if idx > 0 and claimed[idx - 1][1] > span[0]:
+        return True, idx
+    if idx < len(claimed) and claimed[idx][0] < span[1]:
+        return True, idx
+    return False, idx
+
+
 def detect_temporal_expressions(text: str) -> list[TemporalExpression]:
     """Find temporal expressions in `text`, in the order they appear.
 
     Resolved expressions carry `start`/`end`; unresolved ones carry `label`
     only. Overlapping matches are resolved in favour of the more specific
-    pattern, and expressions that resolve to the same interval — or to the same
-    label — are reported once, since two mentions of 1897 are one point in time.
+    pattern, and expressions that resolve to the same interval, or to the same
+    label, are reported once, since two mentions of 1897 are one point in time.
     """
     accepted: list[_Match] = []
     claimed: list[tuple[int, int]] = []
@@ -346,12 +365,13 @@ def detect_temporal_expressions(text: str) -> list[TemporalExpression]:
     for pattern, build in _PATTERNS:
         for m in pattern.finditer(text):
             span = m.span("expr") if "expr" in m.groupdict() else m.span()
-            if any(span[0] < end and start < span[1] for start, end in claimed):
+            overlaps, insert_at = _overlaps_claimed(claimed, span)
+            if overlaps:
                 continue
             expression = build(m)
             if expression is None:
                 continue
-            claimed.append(span)
+            claimed.insert(insert_at, span)
             accepted.append(_Match(span=span, expression=expression))
 
     accepted.sort(key=lambda found: found.span)

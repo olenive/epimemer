@@ -243,3 +243,37 @@ class TestMirroring:
             await server.call_tool("graph_stats", {"expected_graph": "default"})
 
             assert [e.record["tool"] for e in published] == ["epimemer.graph_stats"]
+
+    async def test_record_keeps_the_graph_the_call_ran_in_across_concurrent_switch(
+        self, monkeypatch
+    ):
+        import asyncio
+
+        from epimemer.mcp import server as mcp_server
+
+        async with _running() as (server, log, published):
+            storage = server._lifespan_result["storage"]
+            original_record = mcp_server._record_response
+            in_record = asyncio.Event()
+            proceed = asyncio.Event()
+
+            async def delayed_record(*args, **kwargs):
+                in_record.set()
+                await proceed.wait()
+                return await original_record(*args, **kwargs)
+
+            monkeypatch.setattr(mcp_server, "_record_response", delayed_record)
+            published.clear()
+
+            stats_task = asyncio.create_task(
+                server.call_tool("graph_stats", {"expected_graph": "default"})
+            )
+            await asyncio.wait_for(in_record.wait(), timeout=3)
+            # The turn already ended; switch the active graph before recording finishes.
+            await storage.switch_database("other")
+            proceed.set()
+            await asyncio.wait_for(stats_task, timeout=3)
+
+            assert records_of(log)[-1].graph == "default"
+            assert published[-1].graph == "default"
+            assert published[-1].record["graph"] == "default"

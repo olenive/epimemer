@@ -339,3 +339,69 @@ class TestPlantingLeavesTheRestOfTheCorpusAlone:
             )
 
         assert await topics(0) == await topics(2)
+
+
+def test_percentile_clamps_out_of_range_percentages(bench):
+    values = [10.0, 20.0, 30.0]
+    assert bench._percentile(values, 0) == 10.0
+    assert bench._percentile(values, -5) == 10.0
+    assert bench._percentile(values, 100) == 30.0
+    assert bench._percentile(values, 150) == 30.0
+
+
+@pytest.mark.asyncio
+async def test_wire_validity_dates_all_facts_of_a_document_together(bench):
+    from epimemer.core.types import EdgeType, NodeType
+    from epimemer.embeddings.mock import MockEmbeddingProvider
+    from epimemer.mcp.config import ServerConfig
+    from epimemer.storage.memory import InMemoryStorage
+
+    storage = InMemoryStorage()
+    await storage.connect()
+    await bench._seed(
+        storage,
+        MockEmbeddingProvider(model_id="bench-embed", dimension=384),
+        ServerConfig(embedding_provider="mock", segmentation_strategy="paragraph"),
+        docs=6,
+        segments=2,
+        publishers=0,
+        corpus="diverse",
+        duplicate_groups=0,
+        duplicate_size=5,
+        facts_per_segment=3,
+        rng=random.Random(7),
+        fact_rng=random.Random("facts:7"),
+    )
+    await bench._wire_validity(storage, share=0.5, rng=random.Random(11))
+
+    facts = list(await storage.query_nodes(node_type=NodeType.FACT))
+    edges = await storage.get_edges_for(
+        [f.id for f in facts], direction="from", edge_type=EdgeType.SOURCED_FROM
+    )
+    by_doc: dict[str, list[tuple[bool, object]]] = {}
+    for fact_edges in edges.values():
+        for edge in fact_edges:
+            period = (edge.validity[0].start.at, edge.validity[0].end.at) if edge.validity else None
+            by_doc.setdefault(edge.dst_id, []).append((bool(edge.validity), period))
+
+    assert by_doc
+    for doc_id, entries in by_doc.items():
+        assert len(set(entries)) == 1, f"document {doc_id} mixed dated/undated facts: {entries}"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--segments", "0"],
+        ["--facts-per-segment", "-1"],
+        ["--searches", "0"],
+        ["--publishers", "-1"],
+        ["--dated-share", "1.5"],
+        ["--n", "abc"],
+        ["--n", "0"],
+    ],
+)
+def test_invalid_cli_arguments_fail_cleanly(args):
+    result = _run(*args)
+    assert result.returncode == 2
+    assert "error:" in result.stderr

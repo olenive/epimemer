@@ -226,6 +226,36 @@ class TestEarlyExit:
         assert received[-1].transitions_fired == 0
         assert not any(isinstance(e, PipelineCompleted) for e in received)
 
+    async def test_caught_phase_timeout_is_not_blamed_for_a_later_error(self, bus):
+        received = _recorder(bus)
+        planned = ("pending_review", "archival_nomination")
+        with pytest.raises(ValueError, match="post-phase error"):
+            async with phase_pipeline(bus, "reflect", planned) as phase:
+                await phase("pending_review", lambda: asyncio.sleep(0))
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(phase("archival_nomination", asyncio.Event().wait), 0.05)
+                raise ValueError("post-phase error")
+
+        assert isinstance(received[-1], PipelineFailed)
+        assert received[-1].transition_name is None
+        assert received[-1].transitions_fired == 1
+
+    async def test_tokens_callback_failure_counts_the_completed_transition(self, bus):
+        received = _recorder(bus)
+
+        def bad_tokens(_result):
+            raise RuntimeError("bad token count")
+
+        with pytest.raises(RuntimeError, match="bad token count"):
+            async with phase_pipeline(bus, "reflect", ("pending_review",)) as phase:
+                await phase("pending_review", lambda: asyncio.sleep(0), tokens=bad_tokens)
+
+        completed = [e for e in received if isinstance(e, TransitionCompleted)]
+        assert len(completed) == 1
+        assert isinstance(received[-1], PipelineFailed)
+        assert received[-1].transitions_fired == 1
+        assert received[-1].transition_name == "pending_review"
+
 
 class TestWatchingChangesNothing:
     async def test_no_events_without_a_bus(self, storage, embedding_provider, bus):

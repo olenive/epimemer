@@ -184,25 +184,25 @@ async def test_failed_reads_count_the_final_error_response(monkeypatch, timeout)
     assert body["notify_user"] is True
 
 
-def test_default_read_budget_warns_at_5000_characters(monkeypatch):
+def test_default_read_budget_warns_at_50000_characters(monkeypatch):
     from epimemer.mcp import read_budget
 
     monkeypatch.delenv("EPIMEMER_READ_BUDGET_CHARS", raising=False)
     monkeypatch.delenv("EPIMEMER_READ_BUDGET_WINDOW_SECONDS", raising=False)
     config = load_config()
-    assert config.read_budget_chars == 10_000
+    assert config.read_budget_chars == 500_000
     assert config.read_budget_window_seconds == 3600
     limits = read_budget.ReadLimits(
         chars=config.read_budget_chars, window_seconds=config.read_budget_window_seconds
     )
-    for size in (4999, 5000):
+    for size in (49_999, 50_000):
         result = {"text": "x" * (size - len(json.dumps({"text": ""})))}
         text, reads = read_budget.read_response(
             "epimemer.search", [], result, json.dumps, limits, now=1
         )
         assert reads == [(1, len(text))]
         body = json.loads(text)
-        if size == 4999:
+        if size == 49_999:
             assert body == result
         else:
             assert body["notify_user"] is True
@@ -218,9 +218,8 @@ async def test_an_oversized_first_reply_never_reaches_the_client_or_history(monk
     deps["config"] = ServerConfig(embedding_provider="mock")
     calls = []
     monkeypatch.setattr(server, "log_tool_call", calls.append)
-    huge = AsyncMock(
-        return_value=({"body": "private text" * 8000}, ResponseMeta(nodes_returned=90))
-    )
+    oversized = "private text" + "x" * deps["config"].read_budget_chars
+    huge = AsyncMock(return_value=({"body": oversized}, ResponseMeta(nodes_returned=90)))
     text = await server._run_with_timeout(
         "epimemer.query_graph", huge, ctx, "", lambda r, m: "90 nodes", expected_graph="default"
     )
@@ -426,3 +425,37 @@ async def test_oversize_guidance_names_available_options(monkeypatch, tool):
     result = json.loads(text)["result"]
     assert result["retry_after_seconds"] == 15
     assert ("max_results" in result["refused"]) == tool.startswith("list_")
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_oversized_metered_error_stays_an_error_with_no_retrieval_record(
+    monkeypatch, timeout
+):
+    ctx = connection()
+    deps = ctx.lifespan_context
+    deps["config"] = deps["config"].model_copy(
+        update={"read_budget_chars": 700, "tool_timeout_seconds": 0.02}
+    )
+    state = deps["connection_state"]
+    state["reads"] = [(time.monotonic(), 50)]
+    calls = []
+    monkeypatch.setattr(server, "log_tool_call", calls.append)
+
+    async def work():
+        if timeout:
+            await asyncio.sleep(10)
+        raise ValueError("secret-detail " * 200)
+
+    reply = await server._run_with_timeout(
+        "epimemer.search", work, ctx, "q=x", lambda r, m: "", expected_graph="default"
+    )
+    body = json.loads(reply)
+    assert "error" in body
+    assert "refused" in body
+    assert "secret-detail" not in reply
+    assert body["notify_user"] is True
+    assert records_of(deps["retrievals"]) == []
+    assert calls[-1].output_summary == ("TIMEOUT" if timeout else "ERROR")
+    assert calls[-1].error is not None
+    assert state["reserved_chars"] == 0
+    assert len(state["reads"]) == 1

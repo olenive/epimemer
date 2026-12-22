@@ -25,10 +25,10 @@ async def split_paragraphs(doc: RawDocument) -> list[Segment]:
     offset = 0
 
     for part in parts:
-        if part.strip():
-            # Find the start of non-whitespace content within the part
-            stripped = part.strip()
-            content_start = offset + part.index(stripped)
+        lstripped = part.lstrip()
+        stripped = lstripped.rstrip()
+        if stripped:
+            content_start = offset + (len(part) - len(lstripped))
             content_end = content_start + len(stripped)
             segments.append(
                 Segment(
@@ -39,19 +39,6 @@ async def split_paragraphs(doc: RawDocument) -> list[Segment]:
                 )
             )
         offset += len(part) + 2  # +2 for the \n\n separator
-
-    # If no segments were found (e.g., all whitespace), return one segment covering everything
-    if not segments and doc.content.strip():
-        stripped = doc.content.strip()
-        start = doc.content.index(stripped)
-        segments.append(
-            Segment(
-                source_id=doc.id,
-                text=stripped,
-                span_start=start,
-                span_end=start + len(stripped),
-            )
-        )
 
     return segments
 

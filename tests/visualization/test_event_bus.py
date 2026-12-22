@@ -147,6 +147,70 @@ async def test_handler_error_does_not_propagate(bus):
     assert len(received) == 1
 
 
+@pytest.mark.asyncio
+async def test_subclass_subscriptions_match_mro(bus):
+    """Subscribing to a base Event class receives concrete and derived subclasses."""
+
+    class SpecialNodeStored(NodeStored):
+        extra: str = "x"
+
+    base_events: list[Event] = []
+    node_events: list[Event] = []
+    bus.subscribe(Event, handler=base_events.append)
+    bus.subscribe(NodeStored, handler=node_events.append)
+
+    special = SpecialNodeStored(graph="g", node=_make_node_view())
+    edge = EdgeStored(graph="g", edge=_make_edge_view())
+    await bus.publish(special)
+    await bus.publish(edge)
+
+    assert base_events == [special, edge]
+    assert node_events == [special]
+
+
+def test_has_subscribers_tracks_subscriptions(bus):
+    assert bus.has_subscribers is False
+    unsub_a = bus.subscribe(NodeStored, handler=lambda _e: None)
+    unsub_b = bus.subscribe(EdgeStored, handler=lambda _e: None)
+    assert bus.has_subscribers is True
+    unsub_a()
+    assert bus.has_subscribers is True
+    unsub_b()
+    assert bus.has_subscribers is False
+
+
+@pytest.mark.asyncio
+async def test_ordered_publisher_reentrant_publish_and_context_isolation(bus):
+    import asyncio
+    from contextvars import ContextVar
+
+    marker: ContextVar[str] = ContextVar("marker", default="clean")
+    seen: list[tuple[str, str]] = []
+    reentered = False
+    publish_ref = None
+
+    async def handler(event: Event) -> None:
+        nonlocal reentered
+        assert isinstance(event, NodeStored)
+        seen.append((event.node.node_id, marker.get()))
+        if not reentered and publish_ref is not None:
+            reentered = True
+            publish_ref(NodeStored(graph="g", node=_make_node_view(node_id="n2")))
+        await asyncio.sleep(0)
+
+    bus.subscribe(NodeStored, handler=handler)
+    token = marker.set("caller-ctx")
+    try:
+        async with bus.ordered_publisher() as publish:
+            publish_ref = publish
+            publish(NodeStored(graph="g", node=_make_node_view(node_id="n1")))
+            publish(NodeStored(graph="g", node=_make_node_view(node_id="n3")))
+    finally:
+        marker.reset(token)
+
+    assert seen == [("n1", "clean"), ("n2", "clean"), ("n3", "clean")]
+
+
 # --- InstrumentedStorage tests ---
 
 

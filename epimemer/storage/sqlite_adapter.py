@@ -38,7 +38,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -80,6 +80,7 @@ from epimemer.storage.active_graph import GraphGuard, make_graph_guard
 from epimemer.storage.bm25 import bm25_scores, containment_first
 from epimemer.storage.protocol import (
     GRAPH_NAME_PATTERN,
+    MAX_COUNTER,
     DeferralOverrides,
     EdgeDirection,
     MergeOverrides,
@@ -92,6 +93,7 @@ from epimemer.storage.protocol import (
     completed_reflect_attempt,
     normalize_for_storage,
     require_own_passages,
+    validate_counter,
     validate_graph_name,
 )
 from epimemer.storage.timestamps import iso_micros
@@ -286,6 +288,10 @@ def _json(value: Any) -> str:
 
 def _json_list(values: Iterable[Any]) -> str:
     return _json([_value(value) for value in values])
+
+
+def _utc_instant(at: datetime) -> datetime:
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
 
 
 def _iso_or_none(at: datetime | None) -> str | None:
@@ -636,18 +642,19 @@ def _set_state(connection: sqlite3.Connection, key: str, value: Any) -> None:
 
 
 def _bump(connection: sqlite3.Connection, key: str) -> int:
-    """Add one to a counter and return the new count, in one statement.
+    """Add one to a counter and return the new count, in one transaction.
 
-    One statement rather than a read and a write, so two processes bumping the
-    same graph cannot both read 4 and both write 5.
+    Uses `BEGIN IMMEDIATE` so two processes bumping the same graph serialize,
+    and checks `MAX_COUNTER` before writing so SQLite cannot promote
+    `2**63 - 1 + 1` into a float string and corrupt `graph_state`.
     """
-    rows = connection.execute(
-        "INSERT INTO graph_state (key, value) VALUES (?, '1') "
-        "ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
-        "RETURNING value",
-        (key,),
-    ).fetchall()
-    return int(rows[0][0])
+    with _transaction(connection):
+        current = int(_state(connection, key) or 0)
+        if current >= MAX_COUNTER:
+            raise OverflowError(f"{key} reached maximum value {MAX_COUNTER}")
+        updated = current + 1
+        _set_state(connection, key, updated)
+    return updated
 
 
 def _reset(connection: sqlite3.Connection, key: str) -> int:
@@ -668,6 +675,8 @@ def _complete_round(connection: sqlite3.Connection) -> ReflectCompletion:
     with _transaction(connection):
         cleared = int(_state(connection, _REFLECT_COUNTER) or 0)
         reflect_round = int(_state(connection, _REFLECT_ROUND) or 0)
+        if cleared > 0 and reflect_round >= MAX_COUNTER:
+            raise OverflowError(f"{_REFLECT_ROUND} reached maximum value {MAX_COUNTER}")
         _set_state(connection, _REFLECT_COUNTER, 0)
         if cleared > 0:
             reflect_round += 1
@@ -1745,7 +1754,7 @@ class SQLiteStorage:
             (label_a, label_b),
         )
         matching = [verdict for verdict in found if set(verdict.label_ids) == wanted]
-        return sorted(matching, key=lambda verdict: verdict.decided_at, reverse=True)
+        return sorted(matching, key=lambda verdict: _utc_instant(verdict.decided_at), reverse=True)
 
     async def query_relation_verdicts(self) -> Sequence[RelationVerdict]:
         return _models(
@@ -1761,7 +1770,7 @@ class SQLiteStorage:
         return _bump(self._db, _REFLECT_COUNTER)
 
     async def set_reflect_counter(self, count: int) -> None:
-        _set_state(self._db, _REFLECT_COUNTER, int(count))
+        _set_state(self._db, _REFLECT_COUNTER, validate_counter(count, name="reflect_counter"))
 
     async def get_reflect_threshold_override(self) -> int | None:
         return _state(self._db, _REFLECT_THRESHOLD)
@@ -1773,7 +1782,7 @@ class SQLiteStorage:
         return int(_state(self._db, _REFLECT_ROUND) or 0)
 
     async def set_reflect_round(self, round: int) -> None:
-        _set_state(self._db, _REFLECT_ROUND, int(round))
+        _set_state(self._db, _REFLECT_ROUND, validate_counter(round, name="reflect_round"))
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         return _complete_round(self._db)
@@ -1797,7 +1806,7 @@ class SQLiteStorage:
         return _reset(self._db, _BACKUP_COUNTER)
 
     async def set_backup_counter(self, count: int) -> None:
-        _set_state(self._db, _BACKUP_COUNTER, int(count))
+        _set_state(self._db, _BACKUP_COUNTER, validate_counter(count, name="backup_counter"))
 
     async def get_backup_threshold_override(self) -> int | None:
         return _state(self._db, _BACKUP_THRESHOLD)

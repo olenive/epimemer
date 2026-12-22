@@ -189,10 +189,22 @@ class TestWhatItRefusesToMatch:
             "the ratio was 1897.5",
             "in 2024-13 nothing happened",
             "on 2024-02-31 nothing happened",
+            "to his dismay 2024",
+            "dismay 12, 2024",
+            "timeout 1990sec",
+            "in 1990sec",
+            "119th century",
+            "19th centuryold",
+            "inbetween 1990 and 2000",
         ],
     )
     def test_finds_nothing(self, text):
         assert detect_temporal_expressions(text) == []
+
+    def test_long_id_before_month_year_does_not_invent_a_day(self):
+        found = only("id 10012 March 1997")
+        assert found.text == "March 1997"
+        assert (found.start, found.end) == (utc(1997, 3, 1), utc(1997, 4, 1))
 
     @pytest.mark.parametrize(
         "text",

@@ -6,21 +6,24 @@ project's, for the few settings that say where a graph lives.
 Factory functions create storage and embedding providers based on the config.
 """
 
+import math
 import os
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from types import UnionType
-from typing import Literal, Union, get_args, get_origin
+from typing import Annotated, Literal, Union, get_args, get_origin
 
 from pydantic import (
     BaseModel,
+    Field,
     PositiveInt,
     TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
 )
+from pydantic.fields import FieldInfo
 
 from epimemer.core.advisories import WarningPolicy
 from epimemer.embeddings.protocol import EmbeddingProvider
@@ -135,8 +138,8 @@ class ServerConfig(BaseModel):
     # an agent that could raise the count could also lower it to 1.
     backup_keep: int | None = None
 
-    tool_timeout_seconds: float = 30.0
-    read_budget_chars: PositiveInt = 10_000
+    tool_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    read_budget_chars: PositiveInt = 500_000
     read_budget_window_seconds: PositiveInt = 3600
 
     # Agent ids the user admits to every graph this server opens
@@ -393,16 +396,21 @@ def user_settings_file_path(environ: Mapping[str, str], home: Path) -> Path | No
     return path if path.is_file() else None
 
 
-def _expected(annotation) -> str:
+def _expected(annotation, metadata: tuple = ()) -> str:
     """What a value of this type looks like in a settings file, in words."""
     origin = get_origin(annotation)
     present = [part for part in get_args(annotation) if part is not type(None)]
     if origin is Literal:
         return "one of " + ", ".join(f'"{choice}"' for choice in present)
     if origin in (Union, UnionType):
-        return _expected(present[0])
+        return _expected(present[0], metadata)
     if origin is list:
         return "a list of names in quotes"
+    positive = any(getattr(meta, "gt", None) == 0 for meta in metadata)
+    if annotation is int and positive:
+        return "a positive whole number"
+    if annotation is float and positive:
+        return "a positive number"
     return {
         str: "text in quotes",
         bool: "true or false",
@@ -411,13 +419,22 @@ def _expected(annotation) -> str:
     }[annotation]
 
 
-def _fits(annotation, value) -> bool:
+def _field_type(field: FieldInfo):
+    """The field's annotation together with any Pydantic constraint metadata."""
+    if field.metadata:
+        return Annotated[(field.annotation, *field.metadata)]
+    return field.annotation
+
+
+def _fits(field: FieldInfo, value: object) -> bool:
     """Whether a value from a settings file can be this setting."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
     # A list setting also reads one comma-separated string, as its variable does.
-    if get_origin(annotation) is list and isinstance(value, str):
+    if get_origin(field.annotation) is list and isinstance(value, str):
         return True
     try:
-        TypeAdapter(annotation).validate_python(value)
+        TypeAdapter(_field_type(field)).validate_python(value, strict=True)
     except ValidationError:
         return False
     return True
@@ -437,9 +454,11 @@ def read_settings_file(path: Path, allowed: tuple[str, ...]) -> dict:
     problems = []
     for key, value in data.items():
         if key in allowed:
-            annotation = ServerConfig.model_fields[key].annotation
-            if not _fits(annotation, value):
-                problems.append(f"`{key}` must be {_expected(annotation)}")
+            field = ServerConfig.model_fields[key]
+            if not _fits(field, value):
+                problems.append(
+                    f"`{key}` must be {_expected(field.annotation, tuple(field.metadata))}"
+                )
         elif key in USER_FILE_SETTINGS:
             problems.append(
                 f"`{key}` is not read from a project's settings file; set it in "
@@ -452,6 +471,21 @@ def read_settings_file(path: Path, allowed: tuple[str, ...]) -> dict:
             )
         else:
             problems.append(f"`{key}` is not a setting")
+    if not problems:
+        try:
+            ServerConfig(**data)
+        except ValidationError as invalid:
+            seen: set[str] = set()
+            for err in invalid.errors():
+                loc = err.get("loc") or ()
+                if loc:
+                    issue = f"`{loc[0]}` has an invalid value"
+                else:
+                    keys = ", ".join(f"`{key}`" for key in sorted(data))
+                    issue = f"invalid setting values for {keys}"
+                if issue not in seen:
+                    seen.add(issue)
+                    problems.append(issue)
     if problems:
         holds = (
             f"A project's settings file says where the graph lives, with these "

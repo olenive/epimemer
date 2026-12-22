@@ -390,6 +390,51 @@ def _bounds_for_view(
     return bounds_for(graph, timepoint.id)
 
 
+def _clamp_sub(moment: datetime, pad: timedelta) -> datetime:
+    floor = datetime.min.replace(tzinfo=moment.tzinfo)
+    try:
+        return moment - pad
+    except OverflowError:
+        return floor
+
+
+def _clamp_add(moment: datetime, pad: timedelta) -> datetime:
+    ceiling = datetime.max.replace(tzinfo=moment.tzinfo)
+    try:
+        return moment + pad
+    except OverflowError:
+        return ceiling
+
+
+def _timeline_moment_span(timeline: Timeline) -> tuple[datetime, datetime] | None:
+    """Earliest and latest dated moments on active timepoints, or reference_time."""
+    earliest: datetime | None = None
+    latest: datetime | None = None
+    for point in active_timepoints(timeline):
+        for moment in (point.start, point.end):
+            if moment is None:
+                continue
+            if earliest is None or moment < earliest:
+                earliest = moment
+            if latest is None or moment > latest:
+                latest = moment
+    if earliest is not None and latest is not None:
+        return earliest, latest
+    if timeline.reference_time is not None:
+        return timeline.reference_time, timeline.reference_time
+    return None
+
+
+def _window_for_span(
+    span: tuple[datetime, datetime] | None, recurrence: Recurrence
+) -> tuple[datetime, datetime] | None:
+    if span is None:
+        return None
+    earliest, latest = span
+    pad = recurrence.rule.period if recurrence.rule.kind == "periodic" else CALENDAR_WINDOW_PAD
+    return _clamp_sub(earliest, pad), _clamp_add(latest, pad)
+
+
 def _recurrence_window(
     timeline: Timeline, recurrence: Recurrence
 ) -> tuple[datetime, datetime] | None:
@@ -403,18 +448,7 @@ def _recurrence_window(
     enumerating from the wall clock would put occurrences on the axis at a place
     the graph never said anything about.
     """
-    moments = [
-        moment
-        for point in active_timepoints(timeline)
-        for moment in (point.start, point.end)
-        if moment is not None
-    ]
-    if not moments:
-        if timeline.reference_time is None:
-            return None
-        moments = [timeline.reference_time]
-    pad = recurrence.rule.period if recurrence.rule.kind == "periodic" else CALENDAR_WINDOW_PAD
-    return min(moments) - pad, max(moments) + pad
+    return _window_for_span(_timeline_moment_span(timeline), recurrence)
 
 
 def _occurrence_to_view(occurrence: Occurrence, materialised_id: str | None) -> OccurrenceView:
@@ -427,8 +461,12 @@ def _occurrence_to_view(occurrence: Occurrence, materialised_id: str | None) -> 
     )
 
 
-def _recurrence_to_view(timeline: Timeline, recurrence: Recurrence) -> RecurrenceView:
-    window = _recurrence_window(timeline, recurrence)
+def _recurrence_to_view(
+    timeline: Timeline,
+    recurrence: Recurrence,
+    span: tuple[datetime, datetime] | None,
+) -> RecurrenceView:
+    window = _window_for_span(span, recurrence)
     materialised = materialised_ids(timeline, recurrence.id)
     enumerated = (
         occurrences_in_window(
@@ -467,6 +505,7 @@ def timeline_to_view(timeline: Timeline, graph: str) -> TimelineView:
     """
     ordering = build_graph(timeline)
     contested = contested_points(timeline)
+    span = _timeline_moment_span(timeline)
     return TimelineView(
         timeline_id=timeline.id,
         name=timeline.name,
@@ -480,7 +519,7 @@ def timeline_to_view(timeline: Timeline, graph: str) -> TimelineView:
             for tp in timeline.timepoints
         ],
         recurrences=[
-            _recurrence_to_view(timeline, recurrence) for recurrence in timeline.recurrences
+            _recurrence_to_view(timeline, recurrence, span) for recurrence in timeline.recurrences
         ],
         reference_time=timeline.reference_time,
         created_at=timeline.created_at,

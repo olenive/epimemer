@@ -650,3 +650,72 @@ async def test_the_last_node_type_is_still_a_lexical_seed_without_segments(
     result = await _run(request, embedding_provider, storage)
 
     assert result.provenance[inferences[0].id] == "lexical"
+
+
+async def test_multi_node_types_filter_does_not_resurrect_excluded_types(populated_graph):
+    """Filtering to two node types must keep excluded types out of fused seeds."""
+    storage, provider = populated_graph
+    request = QueryRequest(
+        query_text="Deep learning will continue to improve with more data",
+        k=10,
+        node_types=[NodeType.TOPIC, NodeType.FACT],
+        graph_hops=0,
+    )
+
+    result = await _run(request, provider, storage)
+
+    assert len(result.nodes) > 0
+    assert all(isinstance(node, (Topic, Fact)) for node in result.nodes)
+    assert "inference-1" not in {node.id for node in result.nodes}
+
+
+async def test_vector_search_batches_node_fetches_and_preserves_order(populated_graph, monkeypatch):
+    """`vector_search` fetches matched nodes via one `get_nodes` call, not per-ID `get_node`."""
+    storage, provider = populated_graph
+    single_calls = 0
+    batch_calls = 0
+    original_get_node = storage.get_node
+    original_get_nodes = storage.get_nodes
+
+    async def counted_get_node(node_id):
+        nonlocal single_calls
+        single_calls += 1
+        return await original_get_node(node_id)
+
+    async def counted_get_nodes(node_ids):
+        nonlocal batch_calls
+        batch_calls += 1
+        return await original_get_nodes(node_ids)
+
+    monkeypatch.setattr(storage, "get_node", counted_get_node)
+    monkeypatch.setattr(storage, "get_nodes", counted_get_nodes)
+
+    results = await vector_search(
+        query_text="Neural networks require large training datasets",
+        embedding_provider=provider,
+        storage=storage,
+        k=4,
+    )
+
+    assert len(results) == 4
+    assert results[0][0].id == "fact-1"
+    assert [score for _, score in results] == sorted((score for _, score in results), reverse=True)
+    assert single_calls == 0
+    assert batch_calls == 1
+
+
+async def test_zero_k_returns_empty_results(populated_graph):
+    storage, provider = populated_graph
+    assert (
+        await vector_search(
+            query_text="Neural networks",
+            embedding_provider=provider,
+            storage=storage,
+            k=0,
+        )
+        == []
+    )
+    request = QueryRequest(query_text="Neural networks", k=0, graph_hops=0)
+    result = await _run(request, provider, storage)
+    assert result.nodes == []
+    assert result.provenance == {}

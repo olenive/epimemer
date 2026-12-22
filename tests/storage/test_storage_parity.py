@@ -12,9 +12,10 @@ differently belongs in this file.
 
 import contextlib
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
 
 from epimemer.core.seat import JudgeConfirmation
 from epimemer.core.temporal import (
@@ -70,6 +71,7 @@ from epimemer.pipelines.timeline.functions import add_timepoint
 from epimemer.pipelines.transfer import bundle_bytes, export_graph
 from epimemer.storage.memory import InMemoryStorage
 from epimemer.storage.protocol import (
+    MAX_COUNTER,
     DeferralOverrides,
     MergeOverrides,
     PassagesCited,
@@ -1802,6 +1804,51 @@ class TestReflectAttempt:
         await store.set_last_reflect_attempt(ReflectAttempt(outcome="timed_out", at=at))
         assert await exported() == before
 
+    @pytest.mark.parametrize(
+        "at",
+        [
+            datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5))),
+            datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=5))),
+        ],
+    )
+    async def test_extreme_offset_timestamp_raises_validation_error(self, store, at):
+        _ = store
+        with pytest.raises(ValidationError):
+            ReflectAttempt(outcome="completed", at=at)
+
+    async def test_surrealdb_retries_write_conflict_on_attempt_and_bumps(self, store, monkeypatch):
+        if not isinstance(store, SurrealDBStorage):
+            return
+
+        from epimemer.storage import surrealdb_adapter
+
+        at = datetime(2026, 12, 21, 16, 0, 0, tzinfo=UTC)
+        attempt = ReflectAttempt(outcome="partial", at=at, not_reached=("similar_pairs",))
+        for target_query, action in (
+            (surrealdb_adapter._ATTEMPT_SET, lambda: store.set_last_reflect_attempt(attempt)),
+            (surrealdb_adapter._REFLECT_BUMP, store.bump_reflect_counter),
+            (surrealdb_adapter._BACKUP_BUMP, store.bump_backup_counter),
+        ):
+            calls = 0
+            original = store._query
+
+            async def flaky(query, params=None, _target=target_query, _orig=original):
+                nonlocal calls
+                if query == _target:
+                    calls += 1
+                    if calls <= 2:
+                        raise RuntimeError("Failed. This transaction can be retried")
+                return await _orig(query, params)
+
+            monkeypatch.setattr(store, "_query", flaky)
+            await action()
+            monkeypatch.undo()
+            assert calls == 3
+
+        assert await store.get_last_reflect_attempt() == attempt
+        assert await store.get_reflect_counter() == 1
+        assert await store.get_backup_counter() == 1
+
 
 class TestAZeroVectorScoresZero:
     """Cosine similarity divides by both norms, and a zero vector has none.
@@ -3401,6 +3448,41 @@ class TestTheReflectCounterCanBeSetOutright:
         await store.set_reflect_counter(4)
         assert await store.bump_reflect_counter() == 5
 
+    @pytest.mark.parametrize("bad", [-1, -(2**63), MAX_COUNTER + 1, True])
+    async def test_out_of_range_values_are_refused(self, store, bad):
+        await store.set_reflect_counter(3)
+        await store.set_reflect_round(2)
+        await store.set_backup_counter(5)
+
+        with pytest.raises(ValueError):
+            await store.set_reflect_counter(bad)
+        with pytest.raises(ValueError):
+            await store.set_reflect_round(bad)
+        with pytest.raises(ValueError):
+            await store.set_backup_counter(bad)
+
+        assert await store.get_reflect_counter() == 3
+        assert await store.get_reflect_round() == 2
+        assert await store.get_backup_counter() == 5
+
+    async def test_bumping_at_64_bit_ceiling_raises_without_corruption(self, store):
+        await store.set_reflect_counter(MAX_COUNTER)
+        with pytest.raises(OverflowError):
+            await store.bump_reflect_counter()
+        assert await store.get_reflect_counter() == MAX_COUNTER
+
+        await store.set_backup_counter(MAX_COUNTER)
+        with pytest.raises(OverflowError):
+            await store.bump_backup_counter()
+        assert await store.get_backup_counter() == MAX_COUNTER
+
+        await store.set_reflect_round(MAX_COUNTER)
+        await store.set_reflect_counter(1)
+        with pytest.raises(OverflowError):
+            await store.complete_reflect_round()
+        assert await store.get_reflect_round() == MAX_COUNTER
+        assert await store.get_reflect_counter() == 1
+
 
 class TestTheReflectRound:
     """The clock deferrals are measured on. Graph state like the reflect counter,
@@ -3921,3 +4003,75 @@ class TestResegmentTx:
             await store.write_batch_tx(nodes=[stranded])
 
         assert await store.get_node(stranded.id) is None
+
+
+class TestRelationVerdictsFor:
+    """`relation_verdicts_for` orders by `decided_at` descending across every backend."""
+
+    async def test_orders_whole_second_and_fractional_timestamps_by_instant(self, store):
+        # Written out of chronological order with a whole-second timestamp between
+        # earlier and later fractional-microsecond instants. Text comparison puts
+        # "...:00Z" after "...:00.500000Z" because "Z" > ".".
+        whole = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        frac_later = datetime(2026, 6, 1, 12, 0, 0, 500000, tzinfo=UTC)
+        earlier = datetime(2026, 6, 1, 11, 59, 59, 999999, tzinfo=UTC)
+        latest = datetime(2026, 6, 1, 12, 0, 1, tzinfo=UTC)
+
+        for vid, ts in (
+            ("v-frac", frac_later),
+            ("v-whole", whole),
+            ("v-latest", latest),
+            ("v-earlier", earlier),
+        ):
+            await store.record_relation_verdict(
+                RelationVerdict(
+                    id=vid,
+                    label_ids=["lbl-a", "lbl-b"],
+                    verdict="distinct",
+                    because=f"reason {vid}",
+                    decided_at=ts,
+                )
+            )
+
+        got = await store.relation_verdicts_for(["lbl-b", "lbl-a"])
+        assert [v.id for v in got] == ["v-latest", "v-frac", "v-whole", "v-earlier"]
+
+    async def test_label_set_matching_with_duplicates_singles_and_supersets(self, store):
+        t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        await store.record_relation_verdict(
+            RelationVerdict(
+                id="v-pair",
+                label_ids=["lbl-a", "lbl-b"],
+                verdict="distinct",
+                because="pair",
+                decided_at=t0,
+            )
+        )
+        await store.record_relation_verdict(
+            RelationVerdict(
+                id="v-single",
+                label_ids=["lbl-a"],
+                verdict="distinct",
+                because="single",
+                decided_at=t0 + timedelta(seconds=1),
+            )
+        )
+        await store.record_relation_verdict(
+            RelationVerdict(
+                id="v-triple",
+                label_ids=["lbl-a", "lbl-b", "lbl-c"],
+                verdict="distinct",
+                because="triple",
+                decided_at=t0 + timedelta(seconds=2),
+            )
+        )
+
+        assert [v.id for v in await store.relation_verdicts_for(["lbl-a", "lbl-b", "lbl-a"])] == [
+            "v-pair"
+        ]
+        assert [v.id for v in await store.relation_verdicts_for(["lbl-a"])] == ["v-single"]
+        assert [v.id for v in await store.relation_verdicts_for(["lbl-a", "lbl-a"])] == ["v-single"]
+        assert [v.id for v in await store.relation_verdicts_for(["lbl-c", "lbl-a", "lbl-b"])] == [
+            "v-triple"
+        ]
+        assert list(await store.relation_verdicts_for([])) == []

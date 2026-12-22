@@ -496,3 +496,84 @@ async def test_failed_run_detaches_its_observer_before_retry():
 
     assert [e.pipeline_name for e in events[size:] if isinstance(e, TransitionFired)] == ["retry"]
     assert events[-1].transitions_fired == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_emits_pipeline_failed():
+    bus = create_event_bus()
+    events = _recorder(bus)
+    started = asyncio.Event()
+
+    async def body(x: int) -> int:
+        started.set()
+        await asyncio.Event().wait()
+        return x
+
+    graph = _single_transition_graph(body, [1])
+    task = asyncio.create_task(execute_with_events(graph, bus, "cancel-emit"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    assert isinstance(events[-1], PipelineFailed)
+    assert events[-1].pipeline_name == "cancel-emit"
+    assert events[-1].transitions_fired == 0
+
+
+@pytest.mark.asyncio
+async def test_zero_subscribers_skips_marking_construction(monkeypatch):
+    from epimemer.visualization import instrumented_executor as exec_mod
+
+    bus = create_event_bus()
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("should not build marking without subscribers")
+
+    monkeypatch.setattr(exec_mod, "_marking", boom)
+    graph = _build_simple_graph()
+    result_graph, total = await execute_with_events(graph, bus, "silent")
+
+    assert total == 1
+    output_place = next(p for p in result_graph.places if p.name == "Output")
+    assert output_place.tokens == [10]
+
+
+@pytest.mark.asyncio
+async def test_earlier_cancelled_firing_not_misattributed_to_later_exception(monkeypatch):
+    from petritype import Failed, Runner
+
+    bus = create_event_bus()
+    events = _recorder(bus)
+    graph = _build_simple_graph()
+    captured = []
+    real_observe = NetOperations.observe
+
+    def spy_observe(net, callback):
+        captured.append(callback)
+        return real_observe(net, callback)
+
+    async def fake_run(ctx):
+        # Emit a cancelled failure to observers, then raise a non-firing RuntimeError.
+        for callback in captured:
+            callback(
+                Failed(
+                    firing=1,
+                    transition="double",
+                    kind="cancelled",
+                    error="CancelledError",
+                    put_back=(),
+                ),
+                (),
+                ctx.net,
+            )
+        raise RuntimeError("outer runner failure")
+
+    monkeypatch.setattr(NetOperations, "observe", staticmethod(spy_observe))
+    monkeypatch.setattr(Runner, "run", staticmethod(fake_run))
+    with pytest.raises(RuntimeError, match="outer runner failure"):
+        await execute_with_events(graph, bus, "misattrib")
+
+    assert isinstance(events[-1], PipelineFailed)
+    assert events[-1].transition_name is None
+    assert events[-1].error == "outer runner failure"

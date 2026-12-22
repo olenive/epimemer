@@ -20,6 +20,7 @@ Normally an MCP server auto-spawns it on demand; the CLI is for explicit control
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import signal
 import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -177,6 +179,52 @@ def _requested_file(route_path: str) -> str:
     return os.path.normpath(os.path.join(*route_path.split("/")))
 
 
+def _subscribed(payload: dict) -> Callable[[dict[str, Any]], bool]:
+    """Does a browser's subscription cover this payload's session and graph?"""
+    session_id = payload.get("session_id")
+    event_graph = payload.get("graph", "")
+
+    def _match(st: dict[str, Any]) -> bool:
+        if st["session"] is None or st["session"] != session_id:
+            return False
+        if st["graphs"] is not None and event_graph != "":
+            if not isinstance(event_graph, str) or event_graph not in st["graphs"]:
+                return False
+        return True
+
+    return _match
+
+
+def _allowed_origin(origin: str | None, *, loopback: bool) -> bool:
+    """Validate a WebSocket Origin header against cross-site hijacking.
+
+    On a loopback bind, non-browser clients (missing Origin) and browser pages
+    loaded from loopback HTTP(S) origins are allowed; remote browser origins
+    and opaque `null` origins are rejected.
+    """
+    if not loopback or origin is None:
+        return True
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    return parsed.hostname is not None and on_loopback(parsed.hostname)
+
+
+def _format_host(host: str) -> str:
+    """Bracket an IPv6 literal for use in URLs and host:port labels."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def _with_page_headers(response: Response, requested: str) -> Response:
     """The strict content types, and `no-cache` on the page itself.
 
@@ -238,8 +286,14 @@ def create_hub_app(
     """
     sessions: dict[str, dict[str, Any]] = {}
     browsers: dict[WebSocket, dict[str, Any]] = {}
+    background_tasks: set[asyncio.Task[None]] = set()
     loopback = on_loopback(bind_host)
     candidates = tuple(bundle_dirs)
+
+    def _spawn_background(coro) -> None:
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
 
     # --- browser fan-out ---
 
@@ -270,20 +324,6 @@ def create_hub_app(
     async def _broadcast_system(message: dict) -> None:
         """Send a system message (session up/down) to every browser."""
         await _fanout(message, lambda st: True)
-
-    def _subscribed(payload: dict) -> Callable[[dict[str, Any]], bool]:
-        """Does a browser's subscription cover this payload's session and graph?"""
-        session_id = payload.get("session_id")
-        event_graph = payload.get("graph", "")
-
-        def _match(st: dict[str, Any]) -> bool:
-            if st["session"] is None or st["session"] != session_id:
-                return False
-            if st["graphs"] is not None and event_graph and event_graph not in st["graphs"]:
-                return False
-            return True
-
-        return _match
 
     async def _broadcast_event(payload: dict) -> None:
         """Send an event to browsers subscribed to its session (and graph)."""
@@ -341,6 +381,9 @@ def create_hub_app(
     # --- session (ingest) socket ---
 
     async def handle_ingest(ws: WebSocket) -> None:
+        if not _allowed_origin(ws.headers.get("origin"), loopback=loopback):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         # First message must be a Register.
         try:
@@ -348,7 +391,7 @@ def create_hub_app(
         except WebSocketDisconnect, json.JSONDecodeError:
             await ws.close(code=1002)
             return
-        if first.get("type") != "register":
+        if not isinstance(first, dict) or first.get("type") != "register":
             await ws.close(code=1002)
             return
         try:
@@ -360,10 +403,16 @@ def create_hub_app(
         info = register.info
         sid = info.session_id
 
-        # Reconnect of a known session: cancel any pending drop and reuse the slot.
+        # Reconnect of a known session: cancel any pending drop, fail orphaned
+        # RPCs from the superseded socket, and reuse the slot.
         existing = sessions.get(sid)
-        if existing is not None and existing.get("drop_handle") is not None:
-            existing["drop_handle"].cancel()
+        if existing is not None:
+            if existing.get("drop_handle") is not None:
+                existing["drop_handle"].cancel()
+            for fut in existing["pending_rpcs"].values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError("session reconnected"))
+            existing["pending_rpcs"].clear()
 
         sessions[sid] = {
             "ws": ws,
@@ -393,28 +442,41 @@ def create_hub_app(
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 mtype = msg.get("type")
 
                 if mtype == "event":
-                    payload = dict(msg.get("payload", {}))
+                    raw_payload = msg.get("payload", {})
+                    if not isinstance(raw_payload, dict):
+                        continue
+                    payload = dict(raw_payload)
+                    event_type = payload.get("event_type", "")
+                    if not isinstance(event_type, str):
+                        event_type = ""
                     # Cut here, before the ring and the fan-out, so the live
                     # stream and the replay both carry what this bind allows.
-                    if not loopback and payload.get("event_type") == RETRIEVAL_EVENT_TYPE:
+                    if not loopback and event_type == RETRIEVAL_EVENT_TYPE:
                         payload = _structural_event(payload)
                     payload["session_id"] = sid
                     sessions[sid]["last_event_at"] = _now()
-                    ring_key = _RING_KEYS.get(payload.get("event_type", ""))
+                    ring_key = _RING_KEYS.get(event_type)
                     if ring_key is not None:
                         sessions[sid][ring_key] = remember(
                             sessions[sid][ring_key],
                             payload,
-                            capacity=_ring_capacity(payload["event_type"]),
+                            capacity=_ring_capacity(event_type),
                         )
                     await _broadcast_event(payload)
 
                 elif mtype == "register":
-                    # active_graph (or other info) changed — update registry.
-                    again = Register.model_validate(msg)
+                    # active_graph (or other info) changed: update registry.
+                    try:
+                        again = Register.model_validate(msg)
+                    except ValidationError:
+                        continue
+                    if again.info.session_id != sid:
+                        continue
                     sessions[sid]["info"] = again.info
                     sessions[sid]["schema_version"] = spoken_schema_version(again)
                     await _broadcast_system(
@@ -425,12 +487,16 @@ def create_hub_app(
                     )
 
                 elif mtype == "rpc_response":
-                    fut = sessions[sid]["pending_rpcs"].get(msg.get("request_id"))
+                    req_id = msg.get("request_id")
+                    if not isinstance(req_id, str):
+                        continue
+                    fut = sessions[sid]["pending_rpcs"].get(req_id)
                     if fut is not None and not fut.done():
                         if msg.get("error"):
-                            fut.set_exception(RuntimeError(msg["error"]))
+                            fut.set_exception(RuntimeError(str(msg["error"])))
                         else:
-                            fut.set_result(msg.get("result") or {})
+                            result = msg.get("result")
+                            fut.set_result(result if isinstance(result, dict) else {})
         except WebSocketDisconnect:
             pass
         finally:
@@ -454,9 +520,7 @@ def create_hub_app(
             cur = sessions.get(sid)
             if cur is not None and not cur["connected"]:
                 sessions.pop(sid, None)
-                asyncio.ensure_future(
-                    _broadcast_system({"type": "session_dropped", "session_id": sid})
-                )
+                _spawn_background(_broadcast_system({"type": "session_dropped", "session_id": sid}))
 
         sess["drop_handle"] = loop.call_later(DISCONNECT_GRACE_SECONDS, _drop)
         logger.info("Session disconnected: %s", sid)
@@ -465,6 +529,9 @@ def create_hub_app(
     # --- browser socket ---
 
     async def handle_browser(ws: WebSocket) -> None:
+        if not _allowed_origin(ws.headers.get("origin"), loopback=loopback):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         browsers[ws] = {"seq": 0, "session": None, "graphs": None}
         logger.info("Browser connected (%d total)", len(browsers))
@@ -475,12 +542,25 @@ def create_hub_app(
                     msg = json.loads(raw)
                 except json.JSONDecodeError, TypeError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 sub = msg.get("subscribe")
                 if isinstance(sub, dict):
-                    st = browsers[ws]
-                    st["session"] = sub.get("session")
+                    session = sub.get("session")
+                    if session is not None and not isinstance(session, str):
+                        continue
                     graphs = sub.get("graphs")
-                    st["graphs"] = set(graphs) if isinstance(graphs, list) else None
+                    if graphs is not None:
+                        if not isinstance(graphs, list) or not all(
+                            isinstance(g, str) for g in graphs
+                        ):
+                            continue
+                        graph_set: set[str] | None = set(graphs)
+                    else:
+                        graph_set = None
+                    st = browsers[ws]
+                    st["session"] = session
+                    st["graphs"] = graph_set
                     # You open the dashboard *after* noticing the agent did
                     # something, so a live-only stream is empty exactly when it
                     # is wanted (EVENT_LOG.md §4.2).
@@ -650,10 +730,20 @@ def _hub_host_port() -> tuple[str, int]:
 
 def _try_bind(host: str, port: int) -> socket.socket | None:
     """Bind (host, port) and return the socket, or None if the port is taken."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bare = host.strip("[]")
+    try:
+        addr = ipaddress.ip_address(bare)
+        family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
+            family = infos[0][0]
+        except OSError:
+            return None
+    sock = socket.socket(family, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind((host, port))
+        sock.bind((bare, port))
     except OSError:
         sock.close()
         return None
@@ -662,7 +752,7 @@ def _try_bind(host: str, port: int) -> socket.socket | None:
 
 def probe_health(host: str, port: int, timeout: float = 0.5) -> dict | None:
     """Return the health JSON iff an epimemer hub answers on (host, port)."""
-    url = f"http://{host}:{port}/api/health"
+    url = f"http://{_format_host(host)}:{port}/api/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 (localhost)
             data = json.loads(resp.read().decode())
@@ -681,7 +771,7 @@ def _get_json(url: str, timeout: float = 1.0):
 
 def hub_sessions(host: str, port: int, timeout: float = 1.0) -> list | None:
     """The hub's live session list, or None if the hub is unreachable."""
-    return _get_json(f"http://{host}:{port}/api/sessions", timeout)
+    return _get_json(f"http://{_format_host(host)}:{port}/api/sessions", timeout)
 
 
 def _spawn_detached_hub(host: str, port: int, log_file: str | None, log_level: str) -> None:
@@ -697,7 +787,11 @@ def _spawn_detached_hub(host: str, port: int, log_file: str | None, log_level: s
     env["EPIMEMER_VIZ_PORT"] = str(port)
     env["EPIMEMER_LOG_LEVEL"] = log_level
 
-    out = open(log_file, "a") if log_file else subprocess.DEVNULL  # noqa: SIM115
+    if log_file:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        out = open(log_file, "a")  # noqa: SIM115
+    else:
+        out = subprocess.DEVNULL
     try:
         subprocess.Popen(
             [sys.executable, "-m", "epimemer.visualization.hub"],
@@ -776,7 +870,8 @@ def run() -> int:
         return 1
 
     _write_pidfile()
-    logger.info("Visualization hub listening on http://%s:%d", host, port)
+    formatted_host = _format_host(host)
+    logger.info("Visualization hub listening on http://%s:%d", formatted_host, port)
     home = Path.home()
     bundle_dirs = bundle_candidates(os.environ, home)
     logger.info("Serving the page from %s", ", ".join(map(str, bundle_dirs)))
@@ -800,15 +895,16 @@ def run() -> int:
 
 def status() -> int:
     host, port = _hub_host_port()
+    formatted_host = _format_host(host)
     health = probe_health(host, port, timeout=1.0)
     if health is None:
-        print(f"viz hub: not running (nothing healthy on {host}:{port})")
+        print(f"viz hub: not running (nothing healthy on {formatted_host}:{port})")
         return 1
     print(
-        f"viz hub: running on {host}:{port} "
+        f"viz hub: running on {formatted_host}:{port} "
         f"(pid {health.get('pid')}, version {health.get('version')})"
     )
-    sessions = _get_json(f"http://{host}:{port}/api/sessions") or []
+    sessions = _get_json(f"http://{formatted_host}:{port}/api/sessions") or []
     if not sessions:
         print("  sessions: none")
     for s in sessions:

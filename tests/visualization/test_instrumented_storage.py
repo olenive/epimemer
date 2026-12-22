@@ -113,6 +113,62 @@ class TestTagTopicEmission:
 
         assert await wrapped.get_node(node.id) is not None  # still committed
 
+    async def test_write_batch_tx_survives_emit_failure_with_subscriber(self, bus, monkeypatch):
+        inner = InMemoryStorage()
+        wrapped = instrument_storage(inner, bus)
+        received: list = []
+        bus.subscribe(handler=received.append)
+
+        def boom(node, graph):
+            raise RuntimeError("viz conversion blew up")
+
+        monkeypatch.setattr(instrumented_storage_mod, "node_to_view", boom)
+
+        node = Topic(content="t", source_id="s1")
+        await wrapped.write_batch_tx(nodes=[node])
+
+        assert await wrapped.get_node(node.id) is not None
+
+    async def test_zero_subscribers_skips_view_conversion(self, bus, monkeypatch):
+        inner = InMemoryStorage()
+        wrapped = instrument_storage(inner, bus)
+
+        def boom(*_args, **_kwargs):
+            raise AssertionError("view conversion should be skipped without subscribers")
+
+        monkeypatch.setattr(instrumented_storage_mod, "node_to_view", boom)
+        monkeypatch.setattr(instrumented_storage_mod, "timeline_to_view", boom)
+
+        topic = Topic(content="quiet", source_id="s1")
+        await wrapped.store_node(topic)
+        await wrapped.store_timeline(Timeline(name="quiet-tl"))
+
+        assert await wrapped.get_node(topic.id) is not None
+
+    async def test_set_node_status_tx_publishes_edges_and_counts(self, bus):
+        from epimemer.visualization.events import GraphActionRecorded
+
+        inner = InMemoryStorage()
+        wrapped = instrument_storage(inner, bus)
+        edges_seen: list[EdgeStored] = []
+        actions_seen: list[GraphActionRecorded] = []
+        bus.subscribe(EdgeStored, handler=edges_seen.append)
+        bus.subscribe(GraphActionRecorded, handler=actions_seen.append)
+
+        node = Fact(content="claim", source_id="s1")
+        await wrapped.store_node(node)
+        extra = NodeEdge(src_id=node.id, dst_id="doc1", type=EdgeType.SOURCED_FROM)
+        await wrapped.set_node_status_tx(
+            [node],
+            status=NodeStatus.ACTIVE,
+            at=datetime.now(UTC),
+            edges=[extra],
+        )
+
+        assert [e.edge.edge_id for e in edges_seen] == [extra.id]
+        assert len(actions_seen) == 1
+        assert actions_seen[0].counts == {"nodes": 1, "edges": 1}
+
 
 class TestSupersessionCounterpart:
     """Counterpart ids: a retirement event has to say *by whom*.

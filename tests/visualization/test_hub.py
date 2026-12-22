@@ -1211,3 +1211,120 @@ async def test_the_api_is_not_shadowed_by_the_page(tmp_path):
 
     assert status == 200
     assert json.loads(body)["service"] == hubmod.HUB_SERVICE
+
+
+# --- WebSocket hardening, CSWSH, reconnects, and IPv6 ---
+
+
+async def test_ingest_rejects_non_dict_first_message(hub):
+    async with websockets.connect(hub.ingest) as ws:
+        await ws.send(json.dumps(["not", "a", "dict"]))
+        with pytest.raises(websockets.ConnectionClosed) as closed:
+            await asyncio.wait_for(ws.recv(), timeout=3)
+
+    assert closed.value.rcvd.code == 1002
+    assert await _sessions(hub.addr) == []
+
+
+async def test_ingest_tolerates_malformed_frames_and_keeps_serving(hub):
+    async with websockets.connect(hub.ingest) as sess:
+        await _register(sess, _session("s-a"))
+        await _wait(lambda: _pred_len(hub.addr, 1))
+
+        # Non-dict JSON, non-dict payload, unhashable event_type/graph, invalid re-register,
+        # and mismatched session_id re-register must all be ignored cleanly.
+        await sess.send(json.dumps([1, 2, 3]))
+        await sess.send(json.dumps({"type": "event", "payload": "not-a-dict"}))
+        await sess.send(json.dumps({"type": "event", "payload": {"event_type": ["unhashable"]}}))
+        await sess.send(json.dumps({"type": "register", "info": "bad"}))
+        await _register(sess, _session("s-other", graph="hijack"))
+        await sess.send(json.dumps({"type": "rpc_response", "request_id": ["bad"]}))
+
+        async with websockets.connect(hub.ws) as browser:
+            await _subscribe(browser, "s-a")
+            await asyncio.sleep(0.1)
+            await sess.send(PublishEvent(payload=_node_event()).model_dump_json())
+            msg = json.loads(await asyncio.wait_for(browser.recv(), timeout=3))
+
+        assert msg["event_type"] == "node_stored"
+        [listed] = await _sessions(hub.addr)
+        assert listed["session_id"] == "s-a"
+        assert listed["active_graph"] == "memory"
+
+
+async def test_browser_tolerates_malformed_subscribe_frames(hub):
+    async with websockets.connect(hub.ingest) as sess:
+        await _register(sess, _session("s-a"))
+        await _wait(lambda: _pred_len(hub.addr, 1))
+
+        async with websockets.connect(hub.ws) as browser:
+            await browser.send(json.dumps("not-a-dict"))
+            await browser.send(json.dumps({"subscribe": {"session": ["unhashable"]}}))
+            await browser.send(
+                json.dumps({"subscribe": {"session": "s-a", "graphs": [["unhashable"]]}})
+            )
+            await _subscribe(browser, "s-a")
+            await asyncio.sleep(0.1)
+            await sess.send(PublishEvent(payload=_node_event()).model_dump_json())
+            msg = json.loads(await asyncio.wait_for(browser.recv(), timeout=3))
+
+        assert msg["session_id"] == "s-a"
+
+
+@pytest.mark.parametrize("endpoint", ["ws", "ingest"])
+@pytest.mark.parametrize("origin", ["https://evil.example", "http://localhost.evil.com", "null"])
+async def test_loopback_hub_rejects_cross_site_websocket_origins(hub, endpoint, origin):
+    url = getattr(hub, endpoint)
+    with pytest.raises(websockets.InvalidStatus) as exc:
+        async with websockets.connect(url, origin=origin):
+            pass
+    assert exc.value.response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["http://localhost:8765", "https://127.0.0.1:8765", "http://[::1]:8765"],
+)
+async def test_loopback_hub_allows_loopback_browser_origins(hub, origin):
+    async with websockets.connect(hub.ws, origin=origin) as browser:
+        await browser.send(json.dumps({"subscribe": {"session": None, "graphs": None}}))
+
+
+async def test_exposed_hub_allows_remote_browser_origin(exposed_hub):
+    async with websockets.connect(exposed_hub.ws, origin="https://remote.example") as browser:
+        await browser.send(json.dumps({"subscribe": {"session": None, "graphs": None}}))
+
+
+async def test_reconnect_fails_pending_rpcs_from_superseded_socket(hub):
+    async with websockets.connect(hub.ingest) as first:
+        await _register(first, _session("s-a"))
+        await _wait(lambda: _pred_len(hub.addr, 1))
+
+        pending = asyncio.create_task(_http_get(hub.addr, "/api/graphs?session=s-a"))
+        await asyncio.wait_for(first.recv(), timeout=3)
+
+        # A second socket reconnects with the same session id before the first closes.
+        async with websockets.connect(hub.ingest) as second:
+            await _register(second, _session("s-a"))
+            status, body = await asyncio.wait_for(pending, timeout=3)
+
+        assert status == 502
+        assert "reconnected" in json.loads(body)["error"]
+
+
+def test_format_host_brackets_ipv6_literals():
+    assert hubmod._format_host("::1") == "[::1]"
+    assert hubmod._format_host("[::1]") == "[::1]"
+    assert hubmod._format_host("127.0.0.1") == "127.0.0.1"
+    assert hubmod._format_host("localhost") == "localhost"
+
+
+def test_spawn_detached_hub_creates_log_parent_dir(tmp_path, monkeypatch):
+    import subprocess
+
+    log_path = tmp_path / "nested" / "dir" / "hub.log"
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: None)
+
+    hubmod._spawn_detached_hub("127.0.0.1", 8765, str(log_path), "INFO")
+    assert log_path.parent.is_dir()
+    assert log_path.exists()

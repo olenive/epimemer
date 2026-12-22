@@ -98,6 +98,7 @@ from epimemer.storage.active_graph import GraphGuard, make_graph_guard
 from epimemer.storage.bm25 import bm25_scores, containment_first
 from epimemer.storage.protocol import (
     GRAPH_NAME_PATTERN,
+    MAX_COUNTER,
     DeferralOverrides,
     EdgeDirection,
     MergeOverrides,
@@ -110,6 +111,7 @@ from epimemer.storage.protocol import (
     completed_reflect_attempt,
     normalize_for_storage,
     require_own_passages,
+    validate_counter,
     validate_graph_name,
 )
 
@@ -791,16 +793,19 @@ async def _bump(connection: Connection, g: sql.Identifier, key: str) -> int:
     bumping the same graph cannot both read 4 and both write 5: the second
     waits on the first's row lock and adds to what it wrote.
     """
-    row = await _fetch_one(
-        connection,
-        _q(
-            "INSERT INTO {g}.graph_state AS state (key, value) VALUES (%s, '1') "
-            "ON CONFLICT (key) DO UPDATE SET value = to_jsonb(state.value::bigint + 1) "
-            "RETURNING value",
-            g,
-        ),
-        (key,),
-    )
+    try:
+        row = await _fetch_one(
+            connection,
+            _q(
+                "INSERT INTO {g}.graph_state AS state (key, value) VALUES (%s, '1') "
+                "ON CONFLICT (key) DO UPDATE SET value = to_jsonb(state.value::bigint + 1) "
+                "RETURNING value",
+                g,
+            ),
+            (key,),
+        )
+    except errors.NumericValueOutOfRange as exc:
+        raise OverflowError(f"{key} reached maximum value {MAX_COUNTER}") from exc
     assert row is not None
     return int(row[0])
 
@@ -2203,7 +2208,7 @@ class PostgresStorage:
             )
         )
         matching = [verdict for verdict in found if set(verdict.label_ids) == wanted]
-        return sorted(matching, key=lambda verdict: verdict.decided_at, reverse=True)
+        return sorted(matching, key=lambda verdict: _aware(verdict.decided_at), reverse=True)
 
     async def query_relation_verdicts(self) -> Sequence[RelationVerdict]:
         return await self._run(
@@ -2227,7 +2232,7 @@ class PostgresStorage:
         return await self._run(lambda c, g: _bump(c, g, _REFLECT_COUNTER))
 
     async def set_reflect_counter(self, count: int) -> None:
-        await self._put_state(_REFLECT_COUNTER, int(count))
+        await self._put_state(_REFLECT_COUNTER, validate_counter(count, name="reflect_counter"))
 
     async def get_reflect_threshold_override(self) -> int | None:
         return await self._get_state(_REFLECT_THRESHOLD)
@@ -2239,7 +2244,7 @@ class PostgresStorage:
         return int(await self._get_state(_REFLECT_ROUND) or 0)
 
     async def set_reflect_round(self, round: int) -> None:
-        await self._put_state(_REFLECT_ROUND, int(round))
+        await self._put_state(_REFLECT_ROUND, validate_counter(round, name="reflect_round"))
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         return await self._atomic(_complete_round)
@@ -2266,7 +2271,7 @@ class PostgresStorage:
         return await self._reset(_BACKUP_COUNTER)
 
     async def set_backup_counter(self, count: int) -> None:
-        await self._put_state(_BACKUP_COUNTER, int(count))
+        await self._put_state(_BACKUP_COUNTER, validate_counter(count, name="backup_counter"))
 
     async def get_backup_threshold_override(self) -> int | None:
         return await self._get_state(_BACKUP_THRESHOLD)

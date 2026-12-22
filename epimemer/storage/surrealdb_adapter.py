@@ -57,6 +57,7 @@ from epimemer.core.types import (
 from epimemer.storage.active_graph import GraphGuard, make_graph_guard
 from epimemer.storage.bm25 import containment_first
 from epimemer.storage.protocol import (
+    MAX_COUNTER,
     DeferralOverrides,
     EdgeDirection,
     MergeOverrides,
@@ -70,6 +71,7 @@ from epimemer.storage.protocol import (
     completed_reflect_attempt,
     drop_none_values,
     require_own_passages,
+    validate_counter,
     validate_graph_name,
 )
 from epimemer.storage.timestamps import iso_micros
@@ -546,7 +548,7 @@ _SCHEMA_VERSION_RECORD = "schema_version:current"
 _SCHEMA_VERSION = 6
 
 _SCHEMA_VERSION_GET = f"SELECT VALUE version FROM {_SCHEMA_VERSION_RECORD};"
-_SCHEMA_VERSION_SET = f"UPSERT {_SCHEMA_VERSION_RECORD} SET version = $version;"
+_SCHEMA_VERSION_SET = f"UPSERT {_SCHEMA_VERSION_RECORD} SET version = $version RETURN NONE;"
 
 # Version 2, written 2026-09-06: rename the two edge types that were split
 # apart, so a graph written before the split reads under the current names.
@@ -949,11 +951,11 @@ _REFLECT_GET = f"SELECT {_REFLECT_FIELD} FROM {_REFLECT_RECORD};"
 _REFLECT_BUMP = (
     f"UPSERT {_REFLECT_RECORD} SET {_REFLECT_FIELD} = ({_REFLECT_FIELD} ?? 0) + 1 RETURN AFTER;"
 )
-_REFLECT_SET = f"UPSERT {_REFLECT_RECORD} SET {_REFLECT_FIELD} = $count RETURN AFTER;"
+_REFLECT_SET = f"UPSERT {_REFLECT_RECORD} SET {_REFLECT_FIELD} = $count RETURN NONE;"
 
 _ATTEMPT_FIELD = "last_reflect_attempt"
 _ATTEMPT_GET = f"SELECT {_ATTEMPT_FIELD} FROM {_REFLECT_RECORD};"
-_ATTEMPT_SET = f"UPSERT {_REFLECT_RECORD} SET {_ATTEMPT_FIELD} = $attempt;"
+_ATTEMPT_SET = f"UPSERT {_REFLECT_RECORD} SET {_ATTEMPT_FIELD} = $attempt RETURN NONE;"
 
 # The per-graph threshold override shares the record with the counter — same
 # scope, same lifetime — but never the same field. Clearing writes NONE, which
@@ -962,7 +964,7 @@ _ATTEMPT_SET = f"UPSERT {_REFLECT_RECORD} SET {_ATTEMPT_FIELD} = $attempt;"
 _THRESHOLD_FIELD = "reflect_threshold_override"
 
 _THRESHOLD_GET = f"SELECT {_THRESHOLD_FIELD} FROM {_REFLECT_RECORD};"
-_THRESHOLD_SET = f"UPSERT {_REFLECT_RECORD} SET {_THRESHOLD_FIELD} = $threshold RETURN AFTER;"
+_THRESHOLD_SET = f"UPSERT {_REFLECT_RECORD} SET {_THRESHOLD_FIELD} = $threshold RETURN NONE;"
 
 
 def _reflect_count(rows) -> int:
@@ -995,7 +997,7 @@ def _threshold_override(rows) -> int | None:
 _ROUND_FIELD = "reflect_round"
 
 _ROUND_GET = f"SELECT {_ROUND_FIELD} FROM {_REFLECT_RECORD};"
-_ROUND_SET = f"UPSERT {_REFLECT_RECORD} SET {_ROUND_FIELD} = $round RETURN AFTER;"
+_ROUND_SET = f"UPSERT {_REFLECT_RECORD} SET {_ROUND_FIELD} = $round RETURN NONE;"
 
 
 # Closing a reflect, in one statement so the two fields cannot be seen apart:
@@ -1011,10 +1013,33 @@ _ROUND_COMPLETE = (
 )
 
 
-# How often a completion that lost a write conflict is tried again, and the
-# phrase the engine uses to say a failed transaction may be.
+# How often a write that lost a conflict on `graph_state:reflect` is tried
+# again, and the phrase the engine uses to say a failed transaction may be.
 _ROUND_ATTEMPTS = 5
 _RETRYABLE = "can be retried"
+
+
+async def _retry_on_conflict[T](operation: Callable[[], Awaitable[T]]) -> T:
+    """Retry a single-record SurrealDB update that lost a write conflict.
+
+    Two concurrent writes to `graph_state:reflect` can conflict on SurrealDB
+    rather than one waiting, and the engine reports the loser as retryable.
+    """
+    for attempt in range(_ROUND_ATTEMPTS):
+        try:
+            return await operation()
+        except Exception as failed:
+            if _RETRYABLE not in str(failed) or attempt == _ROUND_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(0)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _raise_if_counter_overflow(failed: ServerError, key: str) -> None:
+    """Translate SurrealDB 64-bit integer addition overflow to `OverflowError`."""
+    message = str(failed)
+    if "Cannot perform addition" in message or "overflow" in message.lower():
+        raise OverflowError(f"{key} reached maximum value {MAX_COUNTER}") from failed
 
 
 def _reflect_round(rows) -> int:
@@ -1034,13 +1059,13 @@ _BACKUP_BUMP = (
     f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_FIELD} = ({_BACKUP_FIELD} ?? 0) + 1 RETURN AFTER;"
 )
 _BACKUP_RESET = f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_FIELD} = 0 RETURN BEFORE;"
-_BACKUP_SET = f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_FIELD} = $count RETURN AFTER;"
+_BACKUP_SET = f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_FIELD} = $count RETURN NONE;"
 
 _BACKUP_THRESHOLD_FIELD = "backup_threshold_override"
 
 _BACKUP_THRESHOLD_GET = f"SELECT {_BACKUP_THRESHOLD_FIELD} FROM {_REFLECT_RECORD};"
 _BACKUP_THRESHOLD_SET = (
-    f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_THRESHOLD_FIELD} = $threshold RETURN AFTER;"
+    f"UPSERT {_REFLECT_RECORD} SET {_BACKUP_THRESHOLD_FIELD} = $threshold RETURN NONE;"
 )
 
 
@@ -1068,7 +1093,7 @@ def _backup_threshold_override(rows) -> int | None:
 _MERGE_FIELD = "merge_overrides"
 
 _MERGE_GET = f"SELECT {_MERGE_FIELD} FROM {_REFLECT_RECORD};"
-_MERGE_SET = f"UPSERT {_REFLECT_RECORD} SET {_MERGE_FIELD} = $overrides RETURN AFTER;"
+_MERGE_SET = f"UPSERT {_REFLECT_RECORD} SET {_MERGE_FIELD} = $overrides RETURN NONE;"
 
 
 def _merge_overrides(rows) -> MergeOverrides:
@@ -1089,7 +1114,7 @@ def _merge_overrides(rows) -> MergeOverrides:
 _DEFERRAL_FIELD = "deferral_overrides"
 
 _DEFERRAL_GET = f"SELECT {_DEFERRAL_FIELD} FROM {_REFLECT_RECORD};"
-_DEFERRAL_SET = f"UPSERT {_REFLECT_RECORD} SET {_DEFERRAL_FIELD} = $overrides RETURN AFTER;"
+_DEFERRAL_SET = f"UPSERT {_REFLECT_RECORD} SET {_DEFERRAL_FIELD} = $overrides RETURN NONE;"
 
 
 def _deferral_overrides(rows) -> DeferralOverrides:
@@ -1103,7 +1128,7 @@ def _deferral_overrides(rows) -> DeferralOverrides:
 _WARNING_FIELD = "warning_overrides"
 
 _WARNING_GET = f"SELECT {_WARNING_FIELD} FROM {_REFLECT_RECORD};"
-_WARNING_SET = f"UPSERT {_REFLECT_RECORD} SET {_WARNING_FIELD} = $overrides RETURN AFTER;"
+_WARNING_SET = f"UPSERT {_REFLECT_RECORD} SET {_WARNING_FIELD} = $overrides RETURN NONE;"
 
 
 def _warning_overrides(rows) -> WarningOverrides:
@@ -1125,7 +1150,7 @@ def _warning_overrides(rows) -> WarningOverrides:
 _APPROVED_AGENTS_FIELD = "approved_agent_ids"
 
 _APPROVED_AGENTS_GET = f"SELECT {_APPROVED_AGENTS_FIELD} FROM {_REFLECT_RECORD};"
-_APPROVED_AGENTS_SET = f"UPSERT {_REFLECT_RECORD} SET {_APPROVED_AGENTS_FIELD} = $ids RETURN AFTER;"
+_APPROVED_AGENTS_SET = f"UPSERT {_REFLECT_RECORD} SET {_APPROVED_AGENTS_FIELD} = $ids RETURN NONE;"
 
 
 def _approved_agent_ids(rows) -> list[str]:
@@ -1148,7 +1173,7 @@ _JUDGE_CONFIRMATIONS_FIELD = "judge_confirmations"
 
 _JUDGE_CONFIRMATIONS_GET = f"SELECT {_JUDGE_CONFIRMATIONS_FIELD} FROM {_REFLECT_RECORD};"
 _JUDGE_CONFIRMATIONS_SET = (
-    f"UPSERT {_REFLECT_RECORD} SET {_JUDGE_CONFIRMATIONS_FIELD} = $confirmations RETURN AFTER;"
+    f"UPSERT {_REFLECT_RECORD} SET {_JUDGE_CONFIRMATIONS_FIELD} = $confirmations RETURN NONE;"
 )
 
 
@@ -1177,9 +1202,7 @@ def _judge_confirmations(rows) -> list[JudgeConfirmation]:
 _REQUIRE_JUDGE_FIELD = "require_judge"
 
 _REQUIRE_JUDGE_GET = f"SELECT {_REQUIRE_JUDGE_FIELD} FROM {_REFLECT_RECORD};"
-_REQUIRE_JUDGE_SET = (
-    f"UPSERT {_REFLECT_RECORD} SET {_REQUIRE_JUDGE_FIELD} = $required RETURN AFTER;"
-)
+_REQUIRE_JUDGE_SET = f"UPSERT {_REFLECT_RECORD} SET {_REQUIRE_JUDGE_FIELD} = $required RETURN NONE;"
 
 
 def _require_judge(rows) -> bool | None:
@@ -1272,6 +1295,13 @@ def _decision_row(record: DecisionRecord) -> dict:
     row = _serialize(record)
     row["kind"] = record.kind.value
     row["decided_at"] = iso_micros(record.decided_at)
+    return row
+
+
+def _relation_verdict_row(verdict: RelationVerdict) -> dict:
+    """Serialize a relation verdict row (uid-renamed, canonical timestamp)."""
+    row = _serialize(verdict)
+    row["decided_at"] = iso_micros(verdict.decided_at)
     return row
 
 
@@ -2838,7 +2868,7 @@ class SurrealDBStorage:
 
         for i, verdict in enumerate(relation_verdicts):
             statements.append(f"CREATE relation_verdict CONTENT $verdict_{i}")
-            params[f"verdict_{i}"] = _serialize(verdict)
+            params[f"verdict_{i}"] = _relation_verdict_row(verdict)
 
         statements.append(_upsert("decision", data="decision", uid="decision_uid"))
         params["decision"] = _decision_row(decision)
@@ -2896,7 +2926,11 @@ class SurrealDBStorage:
         bulk("timeline", "verbatim_timelines", [_serialize(t) for t in timelines])
         bulk("metacontext", "verbatim_metacontexts", [_serialize(m) for m in metacontexts])
         bulk("relation_label", "verbatim_labels", [_serialize(rl) for rl in relation_labels])
-        bulk("relation_verdict", "verbatim_verdicts", [_serialize(v) for v in relation_verdicts])
+        bulk(
+            "relation_verdict",
+            "verbatim_verdicts",
+            [_relation_verdict_row(v) for v in relation_verdicts],
+        )
         bulk("decision", "verbatim_decisions", [_decision_row(d) for d in decisions])
         bulk("agent", "verbatim_agents", [_serialize(a) for a in agents])
 
@@ -3332,7 +3366,7 @@ class SurrealDBStorage:
         """
         await self._query(
             "CREATE relation_verdict CONTENT $data",
-            {"data": _serialize(verdict)},
+            {"data": _relation_verdict_row(verdict)},
         )
         return verdict.id
 
@@ -3351,16 +3385,24 @@ class SurrealDBStorage:
         )
 
     async def relation_verdicts_for(self, label_ids: Sequence[str]) -> Sequence[RelationVerdict]:
-        if len(set(label_ids)) != 2:
-            return []
-        a, b = sorted(set(label_ids))
-        rows = await self._query(
-            "SELECT * FROM relation_verdict "
-            "WHERE label_ids CONTAINS $a AND label_ids CONTAINS $b "
-            "ORDER BY decided_at DESC",
-            {"a": a, "b": b},
-        )
-        return [RelationVerdict.model_validate(_clean_record(r)) for r in rows]
+        wanted = set(label_ids)
+        if not wanted:
+            rows = await self._query(
+                "SELECT * FROM relation_verdict "
+                "WHERE array::len(label_ids) = 0 "
+                f"ORDER BY {instant('decided_at')} DESC"
+            )
+        else:
+            distinct = sorted(wanted)
+            a, b = distinct[0], distinct[-1]
+            rows = await self._query(
+                "SELECT * FROM relation_verdict "
+                "WHERE label_ids CONTAINS $a AND label_ids CONTAINS $b "
+                f"ORDER BY {instant('decided_at')} DESC",
+                {"a": a, "b": b},
+            )
+        verdicts = [RelationVerdict.model_validate(_clean_record(r)) for r in rows]
+        return [v for v in verdicts if set(v.label_ids) == wanted]
 
     async def query_relation_verdicts(self) -> Sequence[RelationVerdict]:
         rows = await self._query("SELECT * FROM relation_verdict")
@@ -3373,11 +3415,16 @@ class SurrealDBStorage:
         return _reflect_count(rows)
 
     async def bump_reflect_counter(self) -> int:
-        rows = await self._query(_REFLECT_BUMP)
+        try:
+            rows = await _retry_on_conflict(lambda: self._query(_REFLECT_BUMP))
+        except ServerError as failed:
+            _raise_if_counter_overflow(failed, "reflect_counter")
+            raise
         return _reflect_count(rows)
 
     async def set_reflect_counter(self, count: int) -> None:
-        await self._query(_REFLECT_SET, {"count": count})
+        validated = validate_counter(count, name="reflect_counter")
+        await _retry_on_conflict(lambda: self._query(_REFLECT_SET, {"count": validated}))
 
     async def get_reflect_threshold_override(self) -> int | None:
         rows = await self._query(_THRESHOLD_GET)
@@ -3391,7 +3438,8 @@ class SurrealDBStorage:
         return _reflect_round(rows)
 
     async def set_reflect_round(self, round: int) -> None:
-        await self._query(_ROUND_SET, {"round": int(round)})
+        validated = validate_counter(round, name="reflect_round")
+        await _retry_on_conflict(lambda: self._query(_ROUND_SET, {"round": validated}))
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         # Two completions writing the record at once conflict here rather than
@@ -3399,17 +3447,16 @@ class SurrealDBStorage:
         # retried. Retrying is sound because the statement reads what it
         # changes: the second attempt finds the counter at zero and adds no
         # round, which is what waiting would have produced.
-        for attempt in range(_ROUND_ATTEMPTS):
-            try:
-                rows = await self._query(
+        try:
+            rows = await _retry_on_conflict(
+                lambda: self._query(
                     _ROUND_COMPLETE,
                     {"attempt": completed_reflect_attempt().model_dump(mode="json")},
                 )
-                break
-            except Exception as failed:
-                if _RETRYABLE not in str(failed) or attempt == _ROUND_ATTEMPTS - 1:
-                    raise
-                await asyncio.sleep(0)
+            )
+        except ServerError as failed:
+            _raise_if_counter_overflow(failed, "reflect_round")
+            raise
         row = rows[0] if rows and rows[0] is not None else {}
         return ReflectCompletion(
             stores_cleared=int(row.get("cleared") or 0),
@@ -3422,7 +3469,8 @@ class SurrealDBStorage:
         return None if stored is None else ReflectAttempt.model_validate(stored)
 
     async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
-        await self._query(_ATTEMPT_SET, {"attempt": attempt.model_dump(mode="json")})
+        payload = attempt.model_dump(mode="json")
+        await _retry_on_conflict(lambda: self._query(_ATTEMPT_SET, {"attempt": payload}))
 
     # --- Backup bookkeeping ---
 
@@ -3431,15 +3479,20 @@ class SurrealDBStorage:
         return _backup_count(rows)
 
     async def bump_backup_counter(self) -> int:
-        rows = await self._query(_BACKUP_BUMP)
+        try:
+            rows = await _retry_on_conflict(lambda: self._query(_BACKUP_BUMP))
+        except ServerError as failed:
+            _raise_if_counter_overflow(failed, "backup_counter")
+            raise
         return _backup_count(rows)
 
     async def reset_backup_counter(self) -> int:
-        rows = await self._query(_BACKUP_RESET)
+        rows = await _retry_on_conflict(lambda: self._query(_BACKUP_RESET))
         return _backup_count(rows)
 
     async def set_backup_counter(self, count: int) -> None:
-        await self._query(_BACKUP_SET, {"count": count})
+        validated = validate_counter(count, name="backup_counter")
+        await _retry_on_conflict(lambda: self._query(_BACKUP_SET, {"count": validated}))
 
     async def get_backup_threshold_override(self) -> int | None:
         rows = await self._query(_BACKUP_THRESHOLD_GET)

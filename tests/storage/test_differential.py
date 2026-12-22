@@ -945,11 +945,23 @@ async def counters(step: Step) -> tuple[str, Script]:
         )
     )
     if name == "set_last_reflect_attempt":
+        outcome = rng.choice(("completed", "partial", "timed_out"))
+        sections = (
+            "similar_pairs",
+            "split_candidates",
+            "pending_review",
+            "archival_candidates",
+        )
+        not_reached = (
+            ()
+            if outcome == "completed" or rng.random() < 0.25
+            else tuple(rng.sample(sections, rng.randint(1, len(sections))))
+        )
+        micros = 0 if rng.random() < 0.5 else rng.randrange(1, 1_000_000)
+        at = BASE + timedelta(seconds=step.i, microseconds=micros)
         return _call(
             name,
-            ReflectAttempt(
-                outcome="partial", at=_at(rng, step.i), not_reached=("split_candidates",)
-            ),
+            ReflectAttempt(outcome=outcome, at=at, not_reached=not_reached),
         )
     if name.startswith("set_"):
         return _call(name, rng.randrange(50))

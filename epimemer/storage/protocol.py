@@ -52,6 +52,26 @@ GRAPH_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 EdgeDirection = Literal["from", "to"]
 
 
+# Signed 64-bit integer ceiling, matching SurrealDB's integer storage, SQLite's
+# INTEGER, and Postgres's bigint. Counters are non-negative counts bounded here.
+MAX_COUNTER = 2**63 - 1
+
+
+def validate_counter(value: int, *, name: str = "counter") -> int:
+    """Reject non-integer, negative, or wider-than-64-bit counter values.
+
+    Every backend applies this to `set_reflect_counter`, `set_reflect_round`,
+    and `set_backup_counter` so all four agree on the legal domain (0 to
+    `MAX_COUNTER`) rather than wrapping on SurrealDB or overflowing on SQLite
+    and Postgres.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Invalid {name} {value!r}: must be an integer.")
+    if value < 0 or value > MAX_COUNTER:
+        raise ValueError(f"Invalid {name} {value}: must be between 0 and {MAX_COUNTER}.")
+    return value
+
+
 def validate_graph_name(name: str) -> str:
     """Reject graph names that are not a plain identifier. Returns the name.
 
@@ -197,7 +217,14 @@ class ReflectAttempt(BaseModel, frozen=True):
     @classmethod
     def _as_utc(cls, at: datetime) -> datetime:
         # Match the persisted timestamp even in memory, where no JSON round trip occurs.
-        return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
+        if at.tzinfo is None:
+            return at.replace(tzinfo=UTC)
+        try:
+            return at.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError(
+                f"Timestamp {at.isoformat()} overflows the UTC datetime range."
+            ) from exc
 
 
 def completed_reflect_attempt() -> ReflectAttempt:
