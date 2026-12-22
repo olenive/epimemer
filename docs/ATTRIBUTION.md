@@ -1,509 +1,173 @@
-# Attribution: who judged this
+# Who made a decision?
 
-An agent can be given an identity. The user assigns it, the claim binds it
-to the session and hands back a token the agent carries on its writes, and
-every decision made under it, at ingest and during review, names it. Every
-decision is also appended to a journal, so *what did this agent judge* is one
-query. `review` reads that journal back, least certain
-first; `apply_review` records that somebody checked a decision; `rejudge`
-revises a judgment made at ingest without touching the claim. This is what
-lets a second agent review the first one's decisions and tell them apart from
-its own. Design notes: `dev-docs/REVIEW_MODE.md`.
+“Who merged these two claims, and has anyone checked the merge?”
+Epimemer keeps a decision journal for each graph. Your agent can read
+the journal with `review`, check the evidence and record an answer
+with `apply_review`. For possible problems in the graph itself, use
+[reflection](REFLECTION.md).
 
-## Identity is assigned, not minted
+## Choosing a judge
 
-An agent **proposes a name** and describes itself; the **user** picks which
-judge it is, from the judges this graph already knows, from the name the agent
-proposed, or from a new one they type. What the user picked is what gets
-recorded.
+A **judge** is the identity you assign to an agent for its decisions.
+You can name judges by role, model or task. For example, give the agent
+that summarises meetings and the agent that checks summaries different
+names so you can tell their work apart.
 
+Before writing, the agent proposes a name and a description. These
+examples show MCP arguments in Python notation.
+
+```python
+claim_agent(
+    expected_graph="my-project",
+    agent_id="meeting-reviewer",
+    description="I check decisions against the original meeting notes.",
+)
 ```
-claim_agent(agent_id="olegs-critic", description="Claude Opus, running as the reviewer pass")
+
+You choose the judge. You can pick an existing one, accept the proposal
+or give a different name. If the client cannot ask you directly, follow
+the [approval instructions](JUDGES.md#approving-a-judge). The agent
+must show you any refusal.
+
+- Read back `name` to confirm the choice. `agent_id` is a stable key.
+  `new_agent` tells you whether a new record was created.
+- Use the returned `judge_token` on every write that takes one. Agents
+  sharing a connection each need their own claim and token. Without a
+  token the most recent claim on the connection gets credit.
+- Claim again after a reconnect, `use_graph` or a refusal because the
+  client, conversation or model changed. See [Managing judges](JUDGES.md).
+
+A description is self-reported. Approval assigns responsibility.
+Neither the judge's name nor the description changes search ranking
+or corroboration.
+
+## Finding decisions to check
+
+Ask for a small set of outstanding decisions by the agent that read
+the meeting notes.
+
+```python
+review(
+    expected_graph="my-project",
+    mode="unreviewed",
+    agent_id="meeting-reader",
+    max_results=5,
+)
 ```
 
-Three things follow from the identity being the user's:
-
-- **An unapproved judge is refused.** The refusal is the prompt: there is no
-  separate startup handshake, so the message the agent gets is what it puts
-  to the user, and it names every channel they can approve through.
-- **The user owns the semantics.** Whether judges track a model (*"my llama
-  agent"*), a role (*"my critic"*), or a task (*"my editor reviewer"*) is
-  their scheme. Two harnesses running the same model are one judge or two
-  exactly as they decide.
-- **The same name can appear in two graphs**, because the user can assign it
-  in both. Correlating them is a human act.
-
-## Three layers: the key, the name, and the claim
-
-| Layer | Mutable | What it is for |
-|---|---|---|
-| key (`agent_id`) | never | The join key. Frozen into every decision, and shown to nobody. |
-| name | freely, by the user | The handle: the picker, `review(mode="by_agent")`, a frontend label. Resolved **at read time**. |
-| descriptions | append-only | What the judge claimed to be **then**. Pinned per decision by digest. |
-
-**The name and the description resolve by opposite rules.** A decision shows
-the judge's current name, so a rename carries every old decision with it, and
-the description it gave when it decided, pinned by the digest.
-
-**A handle is anything that names a judge**: its name, its key, or a key it
-used to be recorded under. `claim_agent` and `review` both take one, so an
-agent may propose whatever the user calls this judge, and a returning one may
-pass back the key it was handed. `claim_agent` returns both: `name` is what
-to say to a person, `agent_id` is the key.
-
-## Renaming, and repairing a split
-
-**A name can be changed, and the decisions follow it.** Nothing is
-rewritten: the key each decision recorded does not change, and the name is
-resolved when the row is read.
-
-Two channels, both in the user's hands, because a handle an agent could
-rename is a handle an agent could point at another judge's history:
-
-- The judge picker's **rename** option, which then asks which judge and what
-  to call it;
-- `epimemer agents rename <handle> <name>`, on a served SurrealDB, a SQLite
-  graph or Postgres.
-
-**A name already taken is a question, not an error**: the collision asks
-whether the two are the same judge (`--same-judge` on the CLI). Answering yes
-**consolidates** them: the judge holding the name takes the other's keys as
-former keys and both description histories are kept. Nothing is deleted and
-no journal row is rewritten; an absorbed record is kept and stops being
-offered as a judge in its own right.
-
-After consolidating, *this judge's decisions* is a query over a **set** of
-keys, held in `former_ids`.
-
-## Taking a judge out of use
-
-A retired judge **leaves the picker's main list and `claim_agent` refuses it**,
-by name, by key, by a former key, and through the approved list alike. Its
-record, name, description history, approval and every decision stay exactly as
-they are, and `review(mode="by_agent")` still answers for it.
-
-Sessions already bound to it are left alone: the binding stands until that
-client claims again, after a reconnect or a change of seat, and the refusal
-lands at that `claim_agent`, including one that would otherwise have carried a
-confirmation over. It is per graph, as judge records and approvals are, so a
-judge wanted out everywhere is retired once per graph.
-
-The trail is append-only: retiring appends an episode and reinstating closes
-it. Two channels, the same two that can rename:
-
-- `epimemer agents retire <handle>` and `epimemer agents reinstate <handle>`,
-  on a served SurrealDB, a SQLite graph or Postgres. Neither asks for
-  confirmation;
-- the judge picker's **A retired judge…** entry, shown only where the graph has
-  one. It opens a second picker over the retired judges, brings the chosen one
-  back, and returns to the main picker with it on the list, where choosing it
-  is a separate step.
-
-`epimemer agents list` shows retired judges under a heading of their own with
-the date each was put away.
-
-## Deleting one that has never judged
-
-`epimemer agents delete <handle>` removes a judge's record outright, and it is
-allowed only where nothing in the graph names it. Judges are per graph, which
-is what makes *never used* answerable: the command scans this graph's journal
-rows, nodes, edges and relation records for the judge's keys, prints the
-result, and asks before acting (`--yes` skips the prompt).
-
-Anything above zero is a refusal that states the counts and points at
-`epimemer agents retire` instead. So is a judge that has absorbed another,
-whose keys other rows still carry: a key has to keep resolving to a name for
-as long as anything carries it. Deleting withdraws the approval along with the
-record.
-
-None of the three is reachable from an MCP tool, for the reason renaming is
-not.
-
-## Descriptions append, and are never edited
-
-A decision made last week was made by whatever the agent claimed to be last
-week, and that claim stays readable after it changes its mind. Re-claiming
-with **identical** text is not a new version; only changed wording appends.
-
-## A description is a claim, not a credential
-
-Nothing verifies it. It is self-reported prose, exactly like a fact the agent
-ingests, and it must never be read as a trust signal. Two rules keep it
-honest:
-
-- **`confirmed_at` is the only part with human weight.** It is set only
-  through a channel that terminates at the user, and `None` means
-  *self-described, unconfirmed*, a different state that is never collapsed
-  into the same field.
-- **The judge gates nothing automatically.** No ranking, no corroboration
-  weighting, no default filter. Review *selects* on it; nothing *decides* on
-  it.
-
-## Approval reaches the user, not the agent
-
-No MCP tool can approve an id: a tool the agent calls cannot establish that
-the *user* called it. Three channels can, and all three terminate at a
-person.
-
-| Channel | When it works | What `confirmed_at` then means |
-|---|---|---|
-| the client's elicitation prompt | the client supports elicitation | the user answered through their own UI |
-| `EPIMEMER_APPROVED_AGENTS` | always; read when the backend connects and when the server lands on a graph | the user configured the server before starting it |
-| `epimemer agents confirm <handle>` | **a served SurrealDB, a SQLite graph or Postgres** | the user ran a command the agent cannot run |
-
-An embedded store (`mem://`, `file://`, `surrealkv://`, or the in-memory
-backend) lives inside the server process, and a second connection to it is a
-*separate store*, so there the command refuses and names the environment
-variable instead.
-
-`epimemer agents list` shows a graph's approved judges by name, the key each
-was recorded under, any keys consolidated into it, and what each has said
-about itself, marked confirmed or self-reported.
-
-Both configuration channels take **names**, because a person types names: a
-handle is resolved to the judge that holds it, and one matching nothing is
-admitted as its own key, which is how a judge that has not claimed yet is
-seeded.
-
-## Approval is per graph
-
-Graphs are isolated, and so are their approved lists, their names and their
-keys. A session binds **one** judge, so `use_graph` re-checks it: a judge the
-new graph has not approved is unbound, and the response says so. Ids from
-`EPIMEMER_APPROVED_AGENTS` are applied to whatever graph the server lands on
-before that re-check.
-
-## Several agents on one connection
-
-A claim also hands back a `judge_token`, and a write that carries it is
-credited to the judge that claim named. A client can give more than one agent
-the same MCP connection: Claude Code hands a subagent the connection of the
-agent that spawned it. The session binding holds whichever claimed last, so
-each agent claims its own judge and carries its own token, which names that
-claim for as long as the connection lasts.
-
-A write carrying no token is credited to the most recent claim. A token this
-connection never issued **refuses the write**, with a message naming
-`claim_agent`, rather than falling back to the most recent claim.
-
-Tokens survive a `use_graph`. Approval is re-checked behind a token exactly as
-it is behind the binding, so a token carried into a graph that does not
-approve its judge records unknown, or is refused where the graph requires a
-judge.
-
-## A confirmation belongs to a seat
-
-The seat a claim is made from is the conversation it is made in, the client
-that carries it, and the model behind it. A judge is confirmed in a seat;
-change any part and it is a different seat, and the user is asked again.
-
-Once the user has picked a judge in a seat, that answer is kept with the graph,
-beside its approved judges. A claim from the same seat, the same judge, still
-approved and not retired, binds without the picker, even after a `/mcp`
-reconnect or a server restart, and the response says it was *confirmed in this
-seat on <date>, carried over* (`carried_over`).
-
-A claim that does ask says why, in `asked_because` and in the prompt: the
-client did not say which conversation this is, the model is unknown, this is
-the first claim for this judge in this seat, or which part of the seat changed
-and from what. The model reaches the server only through a client hook
-(`epimemer client-state record`, see INTEGRATION.md); without it every
-reconnect asks.
-
-**A write from a changed seat is refused.** The token and the session binding
-remember the seat their claim was made from, and a write after, say, a model
-switch is refused with the change named: *the model was claude-fable-5-1 and
-is now claude-opus-5-5 since this judge was claimed*. Claiming again asks the
-user which judge the new model is. Reads are unaffected.
-
-Two limits. A subagent shares its parent's conversation, so its seat names
-the parent's model; its token still keeps its writes apart from its parent's.
-And a graph keeps the newest 500 confirmations: a seat that falls off the end
-asks again.
-
-## What a decision records
-
-Once a session has claimed an identity, these writers record it, each on the
-thing the decision landed on:
-
-| Decision | Recorded on |
+| Mode | Selection |
 |---|---|
-| `update`, `supersede_by`, `merge_facts`, `merge_inferences`, `apply_reflection`'s merges, supersessions and archivals | the retired node's lifecycle episode, as `retired_by` |
-| `restore`, `reverse_merge` | the same episode, as `restored_by`: a separate field, because returning is a separate decision |
-| `record_contradiction`, `record_variant`, `link`, `apply_reflection`'s similarity verdicts | the edge, as `judged_by` |
-| `judge_importance` | the value signal, as the latest judge; every entry in the node's reinforcement trail names its own |
-| content written during reflect (synthesised parents, splits, merge survivors) and `update`'s replacement | the new node, as `judged_by`; a topic merge also names the merging judge on each description it kept in the survivor's `description_history` |
-| `segment`, `store_decomposition` | every node and edge the ingest creates, as `judged_by`, including the priors `claim_kind`, `confidence` and `importance`, which nothing downstream re-makes |
-| `link` coining a relation label for the first time | the label's record, as `judged_by`: **the coiner, never the describer** |
-| `reassign_metacontext`, `correct_interval`, `describe_relation` | nothing on the node or edge, since the thing revised was somebody else's judgment; each journals its own row |
-| `order_timepoints` | the ordering constraint, as `judged_by`, beside the `source_id` of whoever asserted the order: the source says, the judge decided that it said that |
-| `resolve_temporal_contradiction` | the resolution appended to the contradiction, as `judged_by`, and where the verdict retired a constraint, that retirement too. Where a split moved a fact's date, the old `timelink` as `retired_by` and the new one as `judged_by` |
-| `merge_timepoints` | the retirement of every constraint it re-pointed, and the old and new `timelink` of every fact it moved, the same way a split does |
-| `add_recurrence`, `end_recurrence`, `record_recurrence_exception` | the rule, the appended bound change, and the exception, each as `judged_by` on the record it wrote |
-| `apply_reflection`'s enrichments | its own journal row, and the replaced wording's `description_history` entry; the node's `judged_by` names whoever wrote its **name** and stays |
-| `rename_topic` | its own `topic_rename` journal row, and the replaced name's `previous_names` entry; the node's `judged_by` stays |
-| `apply_reflection`'s `retained` and `deferred` | the journal alone: a `retention` or a `deferral` row |
-| `reopen` | the withdrawn `assessed` edge, as `retired_by`, for a pair of nodes; the `reopened` verdict row, as `judged_by`, for a pair of relation labels; the journal alone for a retention, a deferral or a declined boundary |
+| `all` (default) | All matching decisions |
+| `by_agent` | One judge's decisions. Requires `agent_id`. |
+| `since` | Decisions from a given time. Requires `since`. |
+| `unreviewed` | Decisions with no subsequent review pointing to them |
+| `warning` | Decisions that went ahead despite a warning that objected to the action |
 
-Three things follow that are easy to get wrong:
+Other arguments narrow any selection. Supply a name, key or former key
+as `agent_id`. Check the returned `judge` for `unknown_here` if the
+handle does not resolve. `since` includes the start, `until` excludes
+the end. Use ISO 8601 timestamps.
 
-- **A correction does not inherit the previous author.** The replacement is
-  the correcting agent's wording, and crediting the earlier one would
-  attribute a sentence they never wrote.
-- **Re-recording a pair does not restamp its edge.** It writes a
-  confirmation instead (see *The journal* below).
-- **Approval is re-checked on every write.** An id the graph no longer
-  approves records as unknown rather than failing the call: writing the name
-  would assert an approval that no longer exists.
+### Which decisions come first?
 
-A document and its segments carry **no** judge: they are the material rather
-than a claim about it. Reusing an existing entity, or a topic node created
-from a tag, does not restamp it either.
+Rated decisions appear first, lowest `certainty` first. Unrated ones
+follow, ordered by the number of these signals.
 
-Accepting a boundary proposal edits an existing edge rather than adding one,
-so the edge keeps its ingesting judge and the journal row records the
-acceptance, with the claim and the source as its two subjects.
-
-## The journal: what did this agent judge
-
-Every decision is **also** appended to a journal, so *what did this agent
-judge* is one query; the fields on nodes and edges are the immutable copy.
-
-A row carries what was decided (`kind`), what it was about (`subject_ids`),
-who decided it, when, and, where an agent supplies one, how certain they
-were.
-
-- **Append is the only write.** A reversal, a confirmation and an overturn
-  are all new rows.
-- **`reviewed` is derived**, from a row whose `reviews` names another.
-- **One judgment, one row.** Forty-four facts out of one document is one
-  reading of one document; an archival sweep, a batch of confirmed
-  descriptions and a batch of declined splits are each one pass over one
-  nomination list. Reflect's other decisions get a row each.
-- **The row is written after the decision lands**, so a refused write leaves
-  no row.
-
-Two kinds are worth knowing about by name. A **correction** and a
-**world_change** are separate kinds, since they are opposite claims about what
-happened. And the two undo kinds, a **reversal** (undoing a merge) and a
-**retraction** (withdrawing a `one_claim` verdict), are the rows that both
-`reviews` and `supersedes` the record they overturn.
-
-**Judgments about time take one kind per writer**:
-
-| Kind | Written by | Records |
-|---|---|---|
-| `temporal_order` | `order_timepoints` | what a source says about the order of points nobody dated, one row per call |
-| `temporal_verdict` | `resolve_temporal_contradiction` | a disagreement about order settled, held, or answered by splitting a point that turned out to be two events |
-| `timepoint_merge` | `merge_timepoints` | two timepoints judged to be one moment; no node is touched |
-| `recurrence` | `add_recurrence` | a rule a source stated, such as "the second Tuesday of every month" |
-| `recurrence_bound` | `end_recurrence` | a rule's end date moved, appended to its history; nothing is retired |
-| `recurrence_exception` | `record_recurrence_exception` | one occurrence cancelled or moved |
-
-**Materialising an occurrence writes no row and names no judge.** Turning one
-occurrence of a rule into a real timepoint goes through `add_timepoint`, which
-names no judge: the judgment was made when the rule was recorded.
-
-**Re-recording a verdict writes a confirmation.** A second agent calling
-`record_contradiction` on a pair that already has one leaves the edge alone
-and writes a row pointing at the original decision. Where there is no original
-row to point at, the pointer stays blank.
-
-**`certainty` is supplied by `apply_review` and `rejudge` and nowhere else.**
-Every other decision is unrated, which is different from a rated 0.5.
-
-## Reading it back: `review`
-
-`review` returns this graph's decisions **least certain first**, so a
-reviewer can start at the top and stop when it stops repaying the attention.
-It writes nothing; acting on what you find goes through the ordinary decision
-tools.
-
-The order is **two tiers that never blend into one score**. A decision whose
-agent declared a low `certainty` comes first, ascending. Everything unrated
-follows, ordered by how many *derived* signals it carries:
-
-| Signal | What it saw |
+| Signal | Reason to look again |
 |---|---|
-| `thin_source` | a subject's own `confidence` is below 0.5 |
-| `wide_merge` | three or more sources collapsed into one node |
-| `open_contradiction` | recorded, and both sides are still active |
-| `ground_moved` | a subject was retired *after* the decision was made |
+| `thin_source` | A subject has confidence below 0.5. |
+| `wide_merge` | A merge combined at least three sources. |
+| `open_contradiction` | Both sides of a recorded contradiction remain active. |
+| `ground_moved` | A subject retired after the decision. |
 
-**An unrated decision never outranks a flagged one.** Blank means *unrated*,
-not *doubtful*, the same rule `confidence` follows, so no amount of derived
-evidence lets absence read as a claim of doubt.
+`certainty_ceiling` includes ratings up to the ceiling and leaves out
+unrated decisions. `unrated_count` shows how many there were before
+this filter. Check `unattributed_count` and `unreviewed_count` too.
+If `truncated` is true, work through what came back before requesting
+more. `max_results` defaults to 200. The
+[read allowance](RETRIEVAL.md#read-limits) applies.
 
-Read `unrated_count` and `unattributed_count` beside the results: three shaky
-rows out of four hundred unrated is not the same answer as three out of four.
-`truncated` says the list was cut; act on what came back and ask again rather
-than raising the cap.
+`graph` names the graph whose decisions you received. `elsewhere` shows
+counts for other graphs and lists any unreadable ones. Only the judge
+and time filters apply to these counts. Check `counted_with` before
+comparing them with a filtered result.
 
-**The answer covers one graph and `graph` names which.** For another,
-`use_graph` and ask again.
+## Recording a review
 
-**`elsewhere` says where else there is something to see.** One count per
-other graph, zeros included, plus a `total`, the filters those counts used
-(`counted_with`), and any graph that could not be read (`unreadable`). No
-rows and no ids. **It counts wider than it reads**: only the judge, `since`
-and `until` narrow the counts, and `mode` and `certainty_ceiling` do not, so
-a graph counted at 12 can list fewer than 12 once you get there.
+Use the decision ID from `review` and your own judge token. If you checked
+only part of a decision, give exactly those `subject_ids`. Omitting them
+says you reviewed every subject.
 
-### Modes and filters
-
-A **mode** names the selection; every other argument narrows whatever it
-selected. So *"what did agent-1 decide yesterday that nobody has checked"* is
-one call.
-
-| Mode | Selects | Needs |
-|---|---|---|
-| `all` | every row | nothing |
-| `by_agent` | one judge's decisions | `agent_id` |
-| `since` | a time window; `until` is exclusive | `since` |
-| `unreviewed` | rows no other record points back at | nothing |
-| `warning` | operations that went ahead against an objecting warning | nothing |
-
-`warning` is the one mode that is a selection on **kind**
-(`proceeded_despite_warning`): *what was decided against a warning?* Its rows
-sit beside the decision they accompany, the warning's own text is in
-`certainty_basis`, and `certainty` stays blank.
-
-**Only a warning that *objects* writes a row.** A same-metacontext
-contradiction, where the tool was right and the warning escalates the finding,
-sets `notify_user` and journals nothing.
-
-Unlike `unsound_inferences`, which is recomputed and goes silent once somebody
-fixes the wording, a `warning` row stays.
-
-`by_agent`'s `agent_id` is a **handle**: a name, a key, or a key the judge
-used to be recorded under. The response's `judge` block says what it
-resolved to, and says `unknown_here` where it resolved to nothing, which is
-what a typo or a forgotten rename produces.
-
-`by_agent` and `since` are the same filters the other modes accept, made
-**mandatory**, so a forgotten filter is refused rather than answered with the
-whole journal.
-
-`certainty_ceiling` is for **counting**, not browsing; the ordering already
-covers browsing. *"Is anything below 0.5 still outstanding before I stop?"*
-is a gate, and a gate wants a number. It is inclusive, and it leaves unrated
-rows out of the list, since blank cannot be told from ordinary.
-`unrated_count` is taken before the ceiling narrows the list, so it still
-says how many decisions the ceiling could not judge.
-
-**It sees only what was decided after the journal existed.** A decision made
-before that left no row, and nothing can reconstruct one.
-
-## Recording that somebody checked: `apply_review`
-
-A review is a row pointing back at a decision, and `apply_review` is the only
-thing that writes one; a confirmation is what makes `review(mode="unreviewed")`
-shrink.
-
-It takes `confirmations` and `dissents`, each entry `{decision_id, because,
-subject_ids?, certainty?, certainty_basis?}`. `because` is required in both,
-since a review marks the decision checked and the next reviewer skips it.
-
-**Neither list changes the graph, and the dissent least of all.** Undoing a
-merge is `reverse_merge`; an archival, `restore`; a `one_claim` verdict, a
-`distinct` through `apply_reflection`; a wrong ingest prior, `rejudge`. A
-dissent records the *finding* and sets only `reviews`, never `supersedes`.
-It is most useful exactly where the undo was **refused**: a merge whose
-survivor has since been contradicted cannot be reversed at all, and this is
-where that finding goes.
-
-`subject_ids` narrows a review to what was actually looked at. One pointer at
-an ingest record covering forty-four facts otherwise tells the graph a
-reviewer checked forty-four when it checked six.
-
-**A retry must not read as a second opinion.** The same judge confirming a
-decision twice, or dissenting from it twice, is refused over the subjects the
-earlier review already covers, naming the row that already says it. Naming
-other subjects of the decision is new work, and a *different* judge is a
-second opinion. On a graph that does not require a
-judge, two blanks cannot be told apart, so a retry there writes a second row.
-
-## Revising a judgment: `rejudge`
-
-`claim_kind`, `confidence` and `confidence_basis` are supplied by an agent
-that read the material, and nothing downstream re-makes them. `rejudge` is
-how review fixes one of them.
-
-**It is not a correction and not a supersession.** `update` is for a claim
-that was wrong or a world that moved. This is for a claim that is fine where
-the *judgment about* it was wrong: a fact labelled `state` that is really an
-`event`, a confidence set too high. Nothing here retires a node, moves an
-edge or writes lineage, and the node keeps its `judged_by`: that field
-records who wrote the wording, which is unchanged.
-
-**The value it replaces is kept**, appended to the node's `rejudgments` trail
-with what it was, what it became and why.
-
-**Three revisions live in their own tools**: `importance` in
-`judge_importance`; a metacontext in `reassign_metacontext`, because it moves
-an edge; and a period in `correct_interval`, because an interval belongs to a
-**(node, source) pair** rather than to a node.
-
-## Withdrawing a metacontext: `reassign_metacontext`
-
-A wrong metacontext makes a node unmergeable with its own twin, stops it
-corroborating the real copy, and puts it in the wrong scoped searches.
-`reassign_metacontext` is how a metacontext is withdrawn or moved.
-
-**`assign` moves it in one call**: withdrawing and then linking would pass
-through a state where the node states no metacontext at all.
-
-**A withdrawal that would leave no metacontexts is refused**, since a node
-stating none is never compared, never merged and returned by no scoped search.
-A real-world fact filed inside a novel's metacontext is `assign` to the
-metacontext holding real-world claims.
-
-**The withdrawal deletes the edge rather than marking it.** The withdrawn
-metacontext survives in the node's `metacontext_reassignments` trail and in
-the journal row, whose timestamp bounds which earlier search and
-corroboration answers were given under the wrong metacontext.
-
-## Correcting a period: `correct_interval`
-
-For an endpoint that is **present and wrong**, see
-[VALIDITY.md](VALIDITY.md#71-correcting-a-period-that-is-present-and-wrong).
-
-## Requiring a judge
-
-By default a write may name a judge or not, and a blank means *unknown*. A
-user who wants every write tied to an agent or a person turns the
-requirement on:
-
-```
-epimemer agents require on            # this graph
-EPIMEMER_REQUIRE_JUDGE=true           # every graph this server opens
+```python
+apply_review(
+    expected_graph="my-project",
+    judge_token=token,
+    confirmations=[
+        {
+            "decision_id": decision_id,
+            "subject_ids": [claim_id],
+            "because": "The minutes explicitly name SQLite as the team's choice.",
+        }
+    ],
+)
 ```
 
-With it on, a write from a session that has not claimed an approved identity
-is **refused**, with a message naming `claim_agent` and this graph's approved
-judges. It covers the tools that create, retire or revise epistemic content.
-Metacontexts are scaffolding rather than claims and stay outside it, and so do
-the timeline tools that only put marks on an axis: `create_timeline`,
-`set_reference_time`, `add_timepoint` and `create_timelink`. The timeline
-tools that assert something go through the same gate as any other write:
-`order_timepoints`, `resolve_temporal_contradiction`, `merge_timepoints`,
-`add_recurrence`, `end_recurrence` and `record_recurrence_exception`.
+Use `dissents` for a finding you disagree with. Both lists require
+`because`. Optional `certainty` and `certainty_basis` describe how
+sure you are about this review. A blank rating means nobody assessed
+certainty. Epimemer refuses the same judge repeating the same verdict
+on subjects already covered. Another judge can offer a second opinion.
+Two anonymous judgments cannot be distinguished.
 
-- **No MCP tool can change it.** `configure_reflection`, `configure_backup`,
-  `configure_merge`, `configure_deferral` and `configure_warnings` are
-  agent-callable because they tune how eagerly the system nominates, suggests
-  or warns; this is a gate on the agent itself.
-- **It is not retroactive.** Rows written without a judge still have none,
-  and still mean unknown, so on a graph that never turns it on an agent that
-  did not name itself cannot be told from any other blank.
-- **Turning it on before approving a judge refuses everything**, and the
-  command says so when you switch it on.
+**A dissent records your finding. Making a change takes a separate
+call.** The dissent remains useful even when an undo is impossible.
 
-## Where it lives
+| What needs fixing? | Tool |
+|---|---|
+| A claim was wrong or became outdated | `update` or `supersede_by` |
+| Two claims were merged by mistake | `reverse_merge` |
+| An active node was archived | `restore` with the saved archive |
+| Two different claims were judged to be one | [Record `distinct`](REFLECTION.md#recording-a-pair) with `apply_reflection` |
+| A fact is an event rather than a state, or its confidence is wrong | `rejudge` with a reason |
+| The importance assessment | `judge_importance` |
+| A claim was filed in the wrong world | `reassign_metacontext` |
+| A source's dates were misread | [`correct_interval`](VALIDITY.md#correcting-a-recorded-date) |
 
-Judges and journal rows are kept per graph and are **not** graph nodes, so
-they never surface in `search` or get swept by `reflect`. A row's
-`subject_ids` holds node ids, or, for the decisions that judge the graph's
-**vocabulary** (`relation_description`, `relation_verdict`, and a `reopened`
-row for a label pair), relation label ids; `review` says which, in each
-subject's `subject_kind`, and a null there means neither resolved.
+`rejudge` preserves the claim and its author. The `rejudgments` trail
+keeps the previous `claim_kind`, `confidence` or `confidence_basis` and
+the reason for the change. To move a claim to the right world, supply
+`assign` when withdrawing its old metacontext. A withdrawal that would
+leave none is refused. The old link is removed and the change is recorded
+in `metacontext_reassignments` and the journal.
+
+## What the journal keeps
+
+Each entry records the kind of decision, its subjects, the judge if known
+and the time. A document yielding many facts can have a single ingest
+entry. A batch of archivals, confirmed descriptions or declined splits
+can likewise share one entry. Refused changes add no decision. Earlier
+work from before the journal existed has no entries.
+
+- `subject_kind` distinguishes a node from a relation label. A null value
+  means the subject could no longer be resolved.
+- `reviews` points to a decision someone checked. `supersedes` points
+  to a decision they overturned. Reversing a merge or withdrawing a
+  `one_claim` verdict does both. `reviewed` is derived from these links.
+- A second judge confirming an existing contradiction leaves its edge
+  intact. The journal records a confirmation and links to the original
+  decision if available.
+- `proceeded_despite_warning` records an objection in `certainty_basis`.
+  A warning that simply alerts the user to a finding, such as a new
+  contradiction, creates no such entry.
+
+Decisions also leave evidence where they took effect. A retirement and
+restoration have separate `retired_by` and `restored_by` fields.
+`judged_by` on a replacement names the agent that wrote the new wording.
+A renamed topic keeps its original author and records the rename in its
+history. Source documents and passages themselves carry no judge.
+
+The journal grows by appending entries. The graph keeps it and the judge
+registry separate from searchable claims. See [managing judges](JUDGES.md)
+for renaming, retirement and required attribution.
+
+[Tool list](../INTEGRATION.md#available-tools) · [User guides](README.md)

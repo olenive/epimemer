@@ -1,290 +1,164 @@
-# Valid time: when a claim was true
+# When a claim was true
 
-Saint Petersburg was Petrograd, then Leningrad, then Saint Petersburg again,
-and each name was true in its period. Epimemer records when each claim held,
-so a succession like that is filed neither as a contradiction nor as a
-correction, and an inference that combines claims never true at the same time
-is caught.
+Your team moved to Postgres on Monday. Your agent read the announcement
+on Friday. On Tuesday the team used Postgres, even though the graph
+still said SQLite.
 
-Design notes: `dev-docs/VALIDITY_DESIGN.md` and `dev-docs/REVIEW_EPISTEMIC.md` §13.
-
----
-
-## 1. Two clocks, named apart
-
-| Axis | Question | Where it lives |
-|---|---|---|
-| **Transaction time** | *When did the graph learn this?* | `created_at`, `superseded_at`, `lifecycle`, read by `graph_as_of` and `query_changes` |
-| **Valid time** | *When was this true?* | validity intervals on `sourced_from` edges, read by `search(valid_as_of=…)` |
-
-Each tool names its clock in its argument, so *"as of 1980"* is never read on
-the wrong axis.
-
----
-
-## 2. Validity lives on the provenance edge, per source
-
-A claim with two sources has **two periods**, and they are kept apart:
-
-```
-fact ──sourced_from[validity: [interval, …]]──> document A
-     └─sourced_from[validity: [interval, …]]──> document B
-```
-
-Nothing unions them onto the node or collapses them at read time: a union of
-a careful source and a sloppy one yields a period neither claims, and an
-intersection of two episodes yields "never". So `search` returns `validity` as
-a list of `(source, intervals)` pairs and the caller decides. Only a
-`sourced_from` edge may carry validity.
-
-`RawDocument` also carries an optional **`published_at`**, when the document
-was published, as against `created_at`, when it was ingested. It never falls
-back to `created_at`.
-
----
-
-## 3. What an interval is
-
-A `ValidityInterval` carries:
-
-| Field | Meaning |
+| Question | Tool |
 |---|---|
-| `start`, `end` | imprecise instants, see below |
-| `timeline_id` | which clock this is measured against |
-| `witnessed_at` | a moment the source actually attests the claim held |
-| `basis` | `stated` or `inferred` |
+| What was true on Tuesday? | `search` with `valid_as_of` checks **valid time**, the periods each source supports. |
+| What did the graph say on Tuesday? | `graph_as_of` checks **transaction time**, when the graph recorded, retired or restored each claim. |
+| Did the migration happen before the outage? | [`query_timeline`](TIMELINES.md) checks dates and recorded order. |
 
-Intervals are **half-open**, and a self-contradictory one (starting at or
-after it ends, or witnessed outside its own endpoints) is refused rather than
-stored.
+## Did the world change, or was the record wrong?
 
-### Endpoints distinguish *unknown* from *unbounded*
+Use `update` to write a replacement or `supersede_by` if it already
+exists. Both require `because`. When evidence cannot settle which
+happened, keep both claims and record the disagreement.
 
-| Kind | Meaning |
-|---|---|
-| `precise` | a date the source gives |
-| `named` | a label the source gives: "during the Renaissance" |
-| `unknown` | the source does not say when this began or ended |
-| `unbounded` | the source says it has *always* held, or holds still |
-
-*"We don't know when it started"* and *"it had no start"* are different claims.
-
-### Timelines, not metacontexts
-
-Validity is measured against a named **timeline**. A fictional date and a real
-one are not comparable, and there is no conversion between them. A timeline
-carries its own `reference_time`, that clock's *now*, so *"is this claim
-current?"* is asked against the relevant timeline rather than the wall clock.
-
-### `basis`: stated or inferred
-
-`stated` means the document gave the date. `inferred` means it was worked
-out, from tense or context or from two documents read together.
-
-**A date the agent knows from world knowledge and the document does not give
-is neither, and must not be supplied at all**: it would be attributed to a
-source that never said it.
-
-### Comparison
-
-`compare_intervals` answers four values, never two:
-
-`before` · `after` · `overlap` · **`unknown`**
-
-Two periods that cannot be placed relative to each other, because an endpoint
-is unknown or because they are on different clocks, give `unknown`, and every
-consumer treats it as *we cannot tell* rather than as false.
-
----
-
-## 4. Only ingest can supply intervals
-
-Epimemer makes no LLM calls, so the calling agent supplies validity at
-`store_decomposition`, per node: tense and the dates written in the text are
-visible at ingest and nowhere afterwards.
-
-Everything downstream **reads**, with two exceptions that write an endpoint
-without reading the text: `apply_reflection(boundaries=[…])` fills one that
-is still **open**, from a succession two documents imply together (§7); and
-`correct_interval` replaces one that is **present and wrong** (§7.1).
-
----
-
-## 5. The world changing is not the same as being wrong
-
-The lifecycle splits on which of the two happened:
-
-| | **Correction** | **World-change** |
+| | The team migrated | The original minutes named the wrong database |
 |---|---|---|
-| The old claim was | wrong | right, and remains right of its period |
-| Node status | `corrected` | `historical` |
-| Lineage edge | `superseded_by` | `temporally_followed_by` |
-| Reversible? | no, terminal | **yes** |
-| Returned by default `search`? | no | yes |
-| Eligible for archival by age? | yes | no |
-| Keeps its own provenance? | no, moved to the replacement | yes |
+| `because` | `the_world_changed` | `it_was_wrong` |
+| Prior status becomes | `historical` | `corrected` |
+| Link to replacement | `temporally_followed_by` | `superseded_by` |
+| Prior claim in default search | Yes | Only with `include_corrected=True` |
+| If the state recurs | Restore with new evidence | A past error stays corrected |
+| Source links | Stay with the original | Move to the replacement |
 
-The caller must say which: `because` is required on `update` and
-`supersede_by`, with no default, because filing a change in the world as an
-error is how a graph forgets its own history.
+A succession records a change. It need not say exactly when the first
+period ended or whether the second followed immediately.
 
-**The succession edge never claims adjacency.** Saint Petersburg to Petrograd
-to Leningrad to Saint Petersburg is three separately observed transitions, so
-cycles and parallel same-direction edges are legal and are never deduplicated.
+### If the team goes back to SQLite
 
-### Recurrence
+The same state can hold twice. `check_conflicts` gives each candidate's
+status. `reflect` lists similar active and historical pairs under
+`recurrences`. Use `restore` with the historical ID in `node_ids` and
+the new document ID in `sourced_from`. Epimemer reactivates the claim
+and adds its new source in one transaction. Supply `validity` if the
+new document supports dates.
 
-This section is about **lifecycle recurrence**: a retired claim becomes true
-again, and `restore` puts it back with the `recurs` verdict. A **recurrence
-rule**, "the second Tuesday of every month", is a pattern on a timeline; see
-[TIMELINES.md](TIMELINES.md).
+The node's `lifecycle` records every absence and return. `query_changes`
+shows these events. A snapshot during an absence leaves the node out.
+A regularly scheduled event, such as a weekly backup, uses a
+[timeline recurrence rule](TIMELINES.md#repeating-events) instead.
 
-`historical` is restorable and `corrected` is not.
+## Recording a period
 
-- Similarity nomination sees historical candidates, which is what makes the
-  **`recurs`** verdict reachable.
-- `check_conflicts` returns each candidate's status, because telling
-  `redundant` from `recurs` *is* that distinction.
-- `reflect` reports mixed active/historical pairs under `recurrences`, apart
-  from `contradictions`: a claim beside its own successor is not in conflict
-  with it.
-- `restore(node_ids=…, sourced_from=…)` reactivates the node **and writes the
-  new source's `sourced_from` edge in one transaction**. Without
-  `sourced_from` it refuses, since the graph would state a claim it cannot
-  attribute.
+A source may say the team used SQLite from 1 January until it switched
+on 5 May. Include this `validity` field on the fact in
+[`store_decomposition`](INGEST.md).
 
-### Lifecycle episodes
+```json
+{
+  "validity": [{
+    "start": {"instant_kind": "precise", "at": "2025-01-01"},
+    "end": {"instant_kind": "precise", "at": "2025-05-05"},
+    "basis": "stated"
+  }]
+}
+```
 
-A node can leave the active set more than once, so its history is an
-**append-only list** of episodes. `query_changes` reads them, which is why a
-node that retired, returned and retired again reports three events, and so
-does `graph_as_of`, which leaves the node out of a snapshot taken during
-either spell.
+An interval includes its start and excludes its end. At the exact
+handover only the new period applies. Epimemer refuses a start at or
+after the end or a witness clearly outside the interval.
 
----
+| `instant_kind` | Meaning |
+|---|---|
+| `precise` | A date or timestamp in `at` |
+| `named` | A phrase in `label`, such as “during the migration” |
+| `unknown` | The source leaves this endpoint open. This is the default. |
+| `unbounded` | The source positively asserts there is no boundary. |
 
-## 6. Reading it back
+Use `witnessed_at` for a moment when the source says the claim held,
+even if it supplies neither endpoint. Each interval needs a `basis`.
+Use `stated` for explicit dates and `inferred` for dates supported by
+context. Never supply dates known only from elsewhere. A document's
+`published_at` records publication. Its `created_at` records ingest.
+Neither tells you when a claim became true.
 
-Retrieval is covered in
-[RETRIEVAL.md](RETRIEVAL.md#7-valid-time-answers-in-groups-never-as-a-filter).
-In short:
+Supply `timeline_id` for a separate clock. Otherwise Epimemer uses
+real-world time. A metacontext says which world a claim describes.
+A timeline says which clock its dates use. Two accounts of a real
+event may share a clock even if they disagree.
 
-- Results carry `validity`, per source, uncollapsed.
-- `valid_as_of` answers in **two buckets**, `valid` and `unknown`, and
-  excludes nothing.
-- The visualiser draws a claim over the period its sources give it when its
-  time axis is set to claim time.
+### Why keep periods per source?
 
----
+One report covers January to March. Another covers June to August.
+Combining them into one interval would invent support for April and
+May. Epimemer keeps each document's intervals on its `sourced_from`
+edge, even after a merge. [Search](RETRIEVAL.md#what-was-true-at-a-particular-time)
+returns them separately in `validity`.
 
-## 7. What reflect does with validity
+For an example using MCP arguments in Python notation, ask about Tuesday.
 
-The phases that read intervals **propose and never write**; see
-[REFLECTION.md](REFLECTION.md).
+```python
+search(
+    expected_graph="my-project",
+    query="Which database did the team use?",
+    valid_as_of="2025-05-06T12:00:00Z",
+)
+```
+
+`valid` means at least one source supports that moment. `unknown` means
+the dates cannot establish it. This includes moments outside all recorded
+periods. Both groups appear. The visualiser's claim time view draws the
+periods sources supplied.
+
+## Checking dates during reflection
 
 ### The soundness check
 
-An inference is listed under `unsound_inferences` when **no source puts its
-premises in the same period**: `compare_intervals` returns `before` or `after`
-for every pair of their stated periods. It reports the offending pairs and
-their dates, not a verdict, and it never blocks.
+An inference may rely on two conditions that never appear together
+in the sources. For example, “the shared service runs on SQLite” might
+combine a description of the old laptop app with a later plan for a
+shared service.
 
-- It is **silent whenever a pair cannot be placed.** `unknown` never flags,
-  so an undated graph produces no findings.
-- Where a premise has several sources, their periods are **unioned per
-  premise** before comparison, the one collapse permitted anywhere here. An
-  over-wide source can suppress a flag, never manufacture one.
+`reflect` lists a pair of premises under `unsound_inferences` only if
+every combination of their recorded periods falls clearly apart.
+Overlapping periods or uncertain comparisons, including different clocks,
+prevent a finding for that pair. An overly broad source can hide a
+problem. A finding calls for another look at the evidence.
 
-It runs at reflect because the two premises usually come from different
-documents, and only reflect sees both.
-
-### The same check, asked about a merge that has not happened
-
-`merge_inferences` makes one node resting on the **union** of the sources'
-premises, so the same check is asked before the merge: reflect's
-`inference_merge_candidates` and the merge's own response carry it as a
-warning. After the merge it cannot be recovered, because the `derived_from`
-edges have moved. The usual answer is to narrow the merged claim's wording or
-period, which is why it warns rather than refuses.
+`merge_inferences` combines premises, so check the same warning on
+`inference_merge_candidates` before deciding to merge. A narrower
+conclusion or period may be more accurate.
 
 ### Boundary proposals
 
-Reflect's `boundary_proposals` cover what **two documents say together**:
+A first report states that the team uses SQLite. A second dates the
+switch to Postgres. Once a judge records the succession, `reflect` can
+propose the second report's start as the first period's end.
 
-> Document 1: *"the city is called Leningrad."*
-> Document 2: *"the city has been called Saint Petersburg since 1991."*
+- A proposal requires a `temporally_followed_by` link. A correction
+  supplies no basis for closing a period.
+- A source must supply a located start or end. Epimemer chooses the
+  boundary nearest the handover when several periods exist. Publication
+  dates alone cannot supply it.
+- Compare `current` with `proposed`. To accept, copy `node_id`,
+  `source_id`, `endpoint`, `at` and `timeline_id` into an entry in
+  `apply_reflection`'s `boundaries` list. **The whole interval becomes
+  inferred**, including an endpoint originally stated by the source.
+- The server checks again when writing. Unless exactly one open period
+  matches, inspect `boundaries_refused` for the reason.
 
-The first document leaves its period open. Only something seeing both can
-close it. Three rules:
+To decline, pass the same fields plus `reason` in `boundaries_declined`.
+The journal records the decision. Another date or endpoint remains a
+separate question. Use [`reopen`](REFLECTION.md#reopening-a-question)
+to revisit a declined proposal.
 
-1. **The succession edge is the licence.** A proposal is drawn only from a
-   `temporally_followed_by` edge, the agent's recorded verdict that the world
-   moved on. Reflect never judges succession itself, and `superseded_by`
-   licenses nothing: a claim that was never true has no period to close.
-2. **Only a date some document actually gives is proposed**: the successor's
-   own located start moved across the edge, or the predecessor's own located
-   end. Where a side holds several periods, the boundary nearest the handover
-   is used.
-3. **Publication dates are never used.** A document published in 2000 bounds
-   when its claim was *asserted*, never when the previous one stopped holding.
+### Correcting a recorded date
 
-So two undated documents yield **no proposal**.
+Use `correct_interval` if a reader misread a date, for example by
+taking a republication date for the original. Supply the claim's
+`node_id`, the **document** ID as `source_id`, a reason in `because`
+and the complete replacement `intervals` list. Include `expected_graph`
+and your `judge_token`. Each interval needs its own `basis`. An empty
+list removes all periods attributed to that source for this claim.
 
-Every proposal is `inferred`, and `apply_reflection(boundaries=[…])` is the
-only thing that writes one. It re-derives which interval is meant from the
-graph as it stands and **refuses** when the request no longer names exactly one
-open period; refusals come back in `boundaries_refused` with a reason.
+The claim stays active if it was active before. The edge keeps the
+previous list in `interval_corrections`. A blank reason, missing claim,
+ambiguous or missing source link, or unchanged list causes a refusal.
+Check the new dates before citing a corroboration count, since reports
+about different periods may now count separately.
 
-A proposal you disagree with is declined through
-`apply_reflection(boundaries_declined=[…])`, with the proposal's identity and
-a required `reason`. The period stays open, and one `boundary_declined`
-journal row records the claim, the source, the endpoint, the date and the
-clock. That stops exactly that proposal being offered again, by `reflect` and
-to a visualiser; a proposal for another date or the other endpoint is a
-different question and is still offered. The decline is a journal row rather
-than an edge, so the two claims can still be nominated as a similar or
-contradictory pair. `reopen(boundary={…})` withdraws a decline, and the
-proposal returns carrying the reopening's reason.
-
-### 7.1 Correcting a period that is present and wrong
-
-`boundary_proposals` fills an endpoint that is **open**. A recorded date that
-was *misread* (a republication date taken for the original, a tense read the
-wrong way) is corrected with `correct_interval(node_id, source_id, intervals,
-because)`.
-
-**It is not a supersession**: the claim is unchanged, nothing is retired and
-no lineage moves. It is a tool of its own rather than a field on `rejudge`
-because an interval belongs to a (node, source) pair, not to a node
-(`dev-docs/REVIEW_MODE.md` §6.5).
-
-**The whole list for that (node, source) pair is replaced**, since an interval
-has no id of its own. An empty list is allowed, and is how a period that was
-invented outright comes off.
-
-**`basis` stays yours to state per interval**, unlike an accepted boundary,
-which is forced to `inferred`: a correction often restores what the document
-actually said.
-
-Refused for a blank `because`, a missing node, a source not named by exactly
-one `sourced_from` edge from that node, or a replacement identical to what is
-there. The prior list is kept in the edge's `interval_corrections` trail.
-Corroboration reads intervals, so that trail and the journal row's timestamp
-bound which answers a wrong interval affected.
-
----
-
-## 8. Known limits
-
-- **`basis` is per interval.** Accepting a proposed boundary marks the whole
-  interval `inferred`, so a start the document *stated* stops being
-  reportable as stated. Leaving it `stated` would have a source appear to
-  assert a date no document gave.
-- **Deduplication merges states and never events.** Identical claims over
-  disjoint periods are one node with several intervals, and the intervals
-  survive a merge because they live on the `sourced_from` edges. But *"Labour
-  is in government"* in 1997 and 2024 is one state, while *"Labour won the
-  election"* in 1997 and 2024 is two events, and the sentences alone cannot
-  tell them apart. The judgment is made at ingest and stored as
-  `Fact.claim_kind`; a fact ingested without one does not merge until
-  `rejudge` supplies it.
+[Reflection](REFLECTION.md) · [User guides](README.md)

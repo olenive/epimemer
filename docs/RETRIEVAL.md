@@ -1,353 +1,184 @@
-# Retrieval: how a search is answered
+# Finding an answer and its sources
 
-`search` is one tool with several arms behind it. This page explains each
-arm: what it contributes, when it fires, and what the result carries because
-of it.
-
-For the tool signature and parameter list, see
-[INTEGRATION.md](../INTEGRATION.md#available-tools). For the design notes,
-see `dev-docs/LEXICAL_SEARCH.md` and `dev-docs/RETRIEVAL_PROVENANCE.md`.
-
----
-
-## 1. Two arms, because they fail in opposite directions
-
-Embedding similarity has no notion of **term rarity**: an identifier like
-`JIRA-4417` embeds close to every other ticket id in the graph, so the wrong
-ids rank about as high as the right one. BM25 keyword matching supplies that
-statistic. So `search` runs two independent arms over the same query:
-
-| Arm | Finds | Blind to |
-|---|---|---|
-| **Vector** | paraphrase, related phrasing, conceptual neighbours | rare exact tokens |
-| **Lexical (BM25)** | identifiers, error codes, names, filenames | anything reworded |
-
-Neither is a fallback for the other, and neither can change what the other
-computes.
-
-### Declaring terms
-
-**Pass the exact strings you care about as `terms`.**
+“Why did the deployment fail?” describes the question. “JIRA-4417”
+identifies the incident. Give the agent both. It can find an explanation
+even when the ticket number appears only in the original document.
 
 ```python
-search("why did the deploy fail", terms=["JIRA-4417", "certificate rotation"])
+search(
+    expected_graph="my-project",
+    query="Why did the deployment fail?",
+    terms=["JIRA-4417", "certificate rotation"],
+    k=3,
+    graph_hops=0,
+)
 ```
 
-- A term is matched **whole**: each term matches only documents containing
-  *all* of its words, which is what separates `JIRA-4417` from `JIRA-4418`.
-- Terms are **ORed** with each other.
-- A term absent from the corpus contributes nothing rather than excluding
-  everything.
+This example shows MCP arguments in Python notation. It requests up to
+three results per search method and skips neighbouring nodes. Use `terms` for
+names, codes and filenames that matter. Each term requires all its words.
+Matching either term can bring back a result. An absent term contributes
+nothing.
 
-Omit `terms` and the lexical arm falls back to the query's own words. Rare
-ones still fire; common ones contribute nothing. **Declaring is the reliable
-path**, and it is the only one that carries the survival guarantee below.
+## How to read an answer
 
----
+- **`nodes`** contains topics, facts and inferences. Check their status,
+  `metacontexts` and any [review labels](REFLECTION.md#review-labels)
+  before relying on them.
+- **`segments`** contains matching passages. A fact's `source_id` points
+  to a passage. If the agent stored “the deployment ticket was closed”,
+  only the passage may contain the ticket number. A matching passage can
+  bring back the claims the agent extracted from it.
+- **`edges`** shows how the results connect. For example, a `supports`
+  edge tells you which inference relies on a fact.
 
-## 2. Fusion is by rank, never by score
+Each node gives a `provenance` value. When several routes found the same
+node, the first applicable label wins.
 
-Cosine similarity and BM25 are on incomparable scales, so the arms are fused
-by **Reciprocal Rank Fusion**, which uses only ranks. Topics, facts,
-inferences and segments each contribute their own ranked list.
-`dev-docs/LEXICAL_SEARCH.md` §3.1 has the formula.
-
-> **Each declared term's best hit survives to the final result**, even where
-> rank fusion would have cut it.
-
-Fallback terms, the ones derived from the query when `terms` is omitted, get
-no such protection.
-
----
-
-## 3. Segments are a second corpus, and answer a different question
-
-The calling agent writes the fact content at `store_decomposition`. If it
-paraphrases *"ticket JIRA-4417 was closed"* into *"the deployment ticket was
-closed"*, the identifier never enters the graph and **no** search of any kind
-recovers it from nodes.
-
-`RawDocument` and `Segment` retain the raw text, so segments are indexed as
-their own corpus:
-
-| Corpus | Question it answers |
+| Label | Why the node appeared |
 |---|---|
-| Nodes | *What do I believe?* |
-| Segments | *Where did I read that?* |
+| `lexical` | A keyword matched its own text. |
+| `segment` | A keyword matched its source passage. |
+| `vector` | Its meaning is close to the query. |
+| `expanded` | A graph edge led to it from another result. |
 
-Segment hits come back under their own `segments` key, since a segment is not
-a graph node. They bridge back: a node's `source_id` is its segment's id, so a
-segment hit also yields the nodes extracted from it. *The id is in passage S;
-here is what we concluded from S.*
+A `date_contested` entry identifies the timeline, timepoint and dispute
+when sources disagree about **when** something happened. A `contested`
+review label concerns the **claim itself**. A topic can also list
+`parents` and `subtopics` with short previews. Use `topic_tree` to explore
+a specific branch.
 
----
+## Read limits
 
-## 4. Every result says how it was reached
+By default, agents on one connection share **500,000 characters of
+replies in a rolling hour** across all graphs.
 
-Each node `search` returns carries `provenance`:
+- At **50,000 characters** or half the limit, whichever comes first, the
+  agent must explain what it is reading and check with you before continuing.
+- If a reply would exceed the remaining allowance, Epimemer withholds it.
+  Check `remaining_chars` and, when available, `retry_after_seconds`.
+  Ask a narrower question or wait for space. For `search` try a smaller
+  `k` and `graph_hops=0`. For `list_sources` or `list_relations` use
+  `name_contains` or `max_results`.
+- `reflect` stays available for graph maintenance. Never try to reconstruct
+  a graph by paging through `find_nodes` or running repeated searches.
 
-| Value | Meaning |
+The following tools share the allowance.
+
+| Purpose | Tools |
 |---|---|
-| `lexical` | a term matched the node's own content |
-| `segment` | a term matched the passage the node was extracted from |
-| `vector` | embedding similarity |
-| `expanded` | reached by an edge from one of the above |
+| Search and navigation | `search`, `find_nodes`, `query_graph`, `topic_tree` |
+| Sources and structure | `list_sources`, `list_relations`, `get_metacontexts` |
+| Time and history | `query_timeline`, `graph_as_of`, `query_changes` |
+| Checking decisions | `check_conflicts`, `review` |
 
-A node reached by more than one route gets the **most specific** label, in
-that order, so a node both arms found is reported as `lexical`.
+See [read settings](CONFIGURATION.md#read-limits) to adjust the
+allowance or window.
 
-The retrieval record (§9) uses the same labels for every tool, plus a fifth,
-`direct`, for a node a tool returned without ranking it: what `find_nodes`,
-`graph_as_of` and `topic_tree` return, the node a `query_graph` walk started
-from, and so on. `direct` never appears on a `search` result, and it carries
-no score.
+## Choosing the right history
 
----
-
-## 5. Graph expansion
-
-Fused seeds are expanded outward along typed edges, `graph_hops` deep
-(default 1), so a fact no query phrasing reaches directly still arrives if it
-hangs off one that does. Only active neighbours are added.
-
-Expansion skips two families by default:
-
-- **History and review edges**: `superseded_by`, `temporally_followed_by`,
-  `merged_into`, and the review bookkeeping. Fanning out from a version node
-  would return a claim's ancestry instead of its subject matter. (Lineage is
-  reported by the fold in §6 instead.)
-- **Provenance and attribution**: `sourced_from`, and user relations whose
-  `kind` is `attribution`. Expanding into these would return the publisher of
-  everything that matched.
-
-`search` always expands with those defaults. `query_graph` walks the same
-expansion and takes `edge_types`, the edge types to follow; a list given there
-replaces both default families. A **retired edge** (one with `retired_at`
-set) is never followed, whatever the list says: a `timelink` that a timepoint
-split or merge moved, or an `assessed` edge that `reopen` withdrew. So a fact
-whose date moved to a new point is reached through its new link only, while
-the old one stays in the record.
-
-`tagged_with_topic` and relationship-kind user edges *are* followed,
-alongside `about` and `extracted_under_topic`: they say what a node is about.
-`supports` is followed too, and says which inference a fact is evidence for.
-
----
-
-## 6. History comes back by default, folded
-
-A claim retired because the world moved on (`historical`) is returned by
-default and says so in its `status`; `include_historical=False` leaves it out
-when only what holds now is wanted. A claim retired for being *wrong*
-(`corrected`) is off by default and reachable with `include_corrected=True`,
-for *"what did we believe about X that turned out wrong?"*.
-
-Results are folded by **lineage**, or ranking would fill with versions of one
-claim. When a retired node and the claim that replaced it both match, the
-replacement takes the slot and the earlier one attaches to it under
-`earlier_versions`, with its id, a preview and its status.
-
-Three rules of the fold:
-
-- **It reads the node's status, not the edge.** Two `active` nodes joined by
-  a lineage edge are two current claims, the shape `restore` leaves behind,
-  and neither is folded.
-- **The walk is cycle-safe.** Recurrence makes cycles legal on
-  `temporally_followed_by`, and a cycle has no last version, so its
-  best-ranked member hosts the rest.
-- **The top-k cut happens after the fold.** Retrieval over-fetches to make
-  room.
-
----
-
-## 7. Valid time answers in groups, never as a filter
-
-`valid_as_of` asks *what was true then*, read against the clock `timeline_id`
-names (the wall clock when omitted). It never excludes anything. Every result
-carries `valid_at`, and the response repeats the split as id lists under a
-top-level `valid_at`:
-
-| Bucket | Meaning |
+| Question | Option |
 |---|---|
-| `valid` | some source asserts the claim held at that moment |
-| `unknown` | nobody says |
+| Which database do we use now? | Set `include_historical=False` for current claims. |
+| What did we use before? | Historical claims come back by default. Check `status` and `earlier_versions`. |
+| What did we once believe that proved wrong? | Add `include_corrected=True`. |
+| Which database was in use on Monday? | Supply `valid_as_of` with a date and, for another clock, `timeline_id`. |
+| What had we recorded by Monday? | Use `graph_as_of`. Use `query_changes` for a period. |
 
-There is no third bucket. An interval asserts what a source says and
-**nothing about the world outside itself**, so a moment nobody dated is
-*unknown*, not false, and periods recorded on another clock count as unknown.
-A claim provably valid at that moment also keeps its own slot rather than
-folding into a later version of itself (§6).
+When several versions of a claim match, the replacement usually gets one
+result slot. Earlier versions appear under `earlier_versions` with ID,
+preview and status. This happens before the final result limit. Two active
+versions keep separate slots. For a cycle with no last version, the
+highest-ranked member holds the rest.
 
-Nodes whose sources dated them also carry `validity`: one entry per source,
-with the periods that source asserts, uncollapsed, for the reason
-[VALIDITY.md](VALIDITY.md#2-validity-lives-on-the-provenance-edge-per-source)
-§2 gives.
+### What was true at a particular time?
 
-`valid_as_of` is when a claim was true; what the graph held at an instant is
-`graph_as_of`, a different clock.
+With `valid_as_of`, each result has a `valid_at` label. The response also
+groups IDs under `valid_at`. **Valid** means at least one source places
+the claim at that moment. **Unknown** means the available dates cannot
+establish that, including dates on other clocks. Both groups remain visible.
+An earlier version supported at that moment keeps its own slot.
 
----
+Read `validity` for the separate periods each source supplied.
+[When a claim was true](VALIDITY.md) explains why they stay separate.
 
-## 8. What else rides on a result
+## Limiting a search to one world
 
-- **Metacontext labels** (`metacontexts`), always, so fiction and fact never
-  come back mixed without the distinction showing.
-- **Computed review labels** under `review`: `superseded_candidate`,
-  `evidence_stale`, `evidence_merged`, `contested`, derived at read time from
-  edges, never stored. See [REFLECTION.md](REFLECTION.md#4-review-labels).
-- **`date_contested`**, on a node linked by `timelink` to a timepoint whose
-  place in time is disputed, and present only when the list is non-empty. It
-  is a list of `{timeline_id, timepoint_id, temporal_contradiction_id}`, one
-  entry per live link to a contested point. It differs from `contested`:
-  `contested` means the claim itself has a contradiction edge, while
-  `date_contested` means the claim stands and only its position in time is in
-  dispute.
-- **Hierarchy neighbours** on topics that sit in a split hierarchy
-  (`parents` and `subtopics`, as id plus preview), so a caller can drill via
-  `topic_tree` rather than be handed the whole subtree.
-- **`retrieved_at` is stamped** on every returned node. Being retrieved is
-  what tells a used node from a merely old one, and it is what the
-  `never_retrieved` archival class reads. Ranking is unaffected. The server
-  setting `EPIMEMER_RECORD_RETRIEVAL=false` turns the stamp off, which leaves
-  `never_retrieved` unable to tell a used node from a stale one.
-- **Corroboration**, but only if asked. See below.
+Use `metacontexts=["the-real"]` for real history. To compare it with a
+novel, include that world's ID too. Results may belong to **any** named
+metacontext. An omitted list searches them all. An unknown ID causes a
+refusal. Older nodes without a metacontext appear only in unrestricted
+searches. A person can assign one with `epimemer metacontexts declare`.
 
-### Corroboration: how many independent sources back this
+A shared topic, such as a city name, may connect fiction and history.
+A scoped search returns only matching nodes, edges between returned
+nodes and passages that supplied at least one claim in scope. Passages
+with no extracted material can appear in an unrestricted search.
 
-`search(include_corroboration=True)` adds, per node, a count of the
-**distinct publishers** behind it, with the sources and contributing nodes
-that produced it. It is a fact about the *graph*, derived at read time and
-never stored, so it changes as the graph does; `confidence` is the prior
-supplied at ingest about the material.
+A fictional world can name a base with `based_on` or
+`set_metacontext_base`, and a divergence with `diverges`. Check
+`metacontext_bases` for that information. To include shared history,
+request both worlds explicitly and check the divergence date.
+`find_nodes` with `variants_in` lists facts linked by `variant_of` to
+the base.
 
-Before reading the number:
+| Tool | What `metacontexts` limits |
+|---|---|
+| `find_nodes` | Filters nodes before applying `limit`. |
+| `query_graph` | Keeps the specified starting node and filters neighbours and connecting edges. |
+| `topic_tree` | Keeps the named topic. Skips an excluded ancestor and removes an excluded subtopic's whole branch. |
 
-- **It counts independence, not strength.** Three hedged reports from three
-  outlets score 3, exactly as three confident ones would. The two signals do
-  not interact and neither substitutes for the other.
-- **It counts publishers, not documents.** Two BBC articles are one source.
-  Publisher identity is exact-name, so "BBC" and "BBC News" are two; the
-  `sources` list shows the working so you can see it.
-- **Documents naming no publisher stand as their own source.** A graph
-  ingested without attribution scores lower for that reason alone.
-  `unattributed_documents` says how many did.
-- **It is computed over a similarity neighbourhood**: the node and the
-  `similarity` edges `apply_reflection` writes on an explicit `one_claim`
-  verdict. The number rises only as judgments accumulate; on a graph nobody
-  has judged yet, it is the distinct publishers behind that node's own
-  documents. A merge moves a pair from the neighbourhood into one node, and a
-  withdrawn verdict stops the pair counting, for good.
-  [REFLECTION.md](REFLECTION.md#6-what-apply_reflection-writes) §6 has both.
-- **A claim about another period is not a second witness.** "The city is
-  called Leningrad" (BBC, 1924–1991) and "the city is called Saint
-  Petersburg" (Reuters, 1991–) are near-identical sentences, so `reflect`
-  pairs them, and Reuters is not backing the Leningrad claim. Where the
-  periods two sources state provably fall clear of each other, the look-alike
-  stops counting and comes back under **`adjacent_periods`** instead, with
-  its publisher, its documents and its own periods. Both claims stay in the
-  graph; only the tally narrows. It fires **only where the dates provably
-  clear each other**: an undated side, a half-dated pair, or intervals kept on
-  different timelines all go on corroborating.
-- **An agreeing inference is listed, not counted.** Two inferences judged
-  `one_claim` draw the same conclusion from their own evidence, and agreement
-  between two conclusions is not a second witness to either. The partner
-  comes back under **`agreeing_inferences`**, with its id and the start of its
-  wording, and the count is what it would be without it. A fact's
-  restatements still count.
+## How many sources agree?
 
-Retired neighbours are read the way [VALIDITY.md](VALIDITY.md) reads them
-everywhere else: a `corrected` claim does not corroborate, because it was
-concluded false; a `historical` one does, because it is still right of its
-period. The *dates*, not the status, decide whether a retired claim witnessed
-this one.
+Set `include_corroboration=True` when source independence matters.
+This extra calculation can be expensive. Check the publishers and
+contributing nodes behind the count before citing it.
 
-**Off by default on cost.** It is several times the cost of every other
-annotation here and rises with the density of `similarity` edges
-(`dev-docs/BENCHMARKS.md`).
+- Two documents from one publisher count once. Names must match exactly.
+  “BBC” and “BBC News” count separately. Each unnamed document counts
+  separately too. Check `unattributed_documents`.
+- The calculation includes the claim and facts linked by a standing
+  `one_claim` [verdict](REFLECTION.md#recording-a-pair). Withdrawing that
+  verdict removes its contribution. Corrected claims cannot corroborate.
+  Historical claims can still support their own period.
+- A similar claim about a demonstrably separate period appears in
+  `adjacent_periods`. For example, a report that a city was called
+  Leningrad in 1980 cannot corroborate its name in 2000. Missing dates
+  or different clocks may prevent that distinction.
+- Two inferences can agree without adding a witness. Look for them in
+  `agreeing_inferences`.
 
-### Metacontext scoping
+The count can change with new evidence. `confidence` records a reader's
+assessment of how strongly the source backs the claim.
 
-`metacontexts` is a list of metacontext ids, and results are the nodes
-standing in **any** of them: a set union the caller states per query. **No
-metacontext inherits another.** A question about a novel's world read against
-real history names both (`["world-of-anarres", "the-real"]`), and one about
-only what the novel says names one.
+## How search ranks results
 
-Omitting the list searches every metacontext. It is optional here and
-required on ingest.
+Embedding similarity finds paraphrases. Keyword search (BM25) favours
+rare words and identifiers. Epimemer combines these rankings using
+reciprocal rank fusion, so each list contributes positions on a common
+scale. The best match for each explicit term survives the ranking step.
+If you omit `terms`, search uses the query's words without that guarantee.
 
-**Every id must resolve in the active graph**, not just the first: one that
-names nothing here is refused rather than silently narrowing the search. A
-node stating no metacontext at all matches nothing scoped and appears only in
-an unscoped search; `epimemer metacontexts declare` assigns such nodes a
-metacontext. Scoped retrieval **over-fetches**, so an in-metacontext node
-ranked below the raw vector top-k is still found.
+`graph_hops` defaults to one. Expansion follows active neighbours through
+topic, tag, support and relationship edges. It skips history, review,
+source and attribution edges. To follow specific links, supply
+`edge_types` to `query_graph`. That list replaces the defaults. Retired
+edges stay out of every traversal.
 
-A world that shares another's history up to a point records it as a
-**base**, with `based_on` on `create_metacontext` or with
-`set_metacontext_base`, and `diverges` saying where the two part, as a date or
-a named moment. An alternate history whose lighthouse never fell is based on
-`the-real` and diverges at
-`{"instant_kind": "named", "label": "the 1962 storm"}`. A metacontext has one
-base. A search or `find_nodes` scoped to it carries the base in
-`metacontext_bases`, `get_metacontexts` shows it, and
-`find_nodes(variants_in=...)` lists its facts with a `variant_of` edge to a
-fact in the base. No claims flow along it: name both metacontexts to search
-the shared history, and trust the base's claims only up to the divergence.
+## What gets recorded
 
-#### A scoped search scopes the whole response
+By default `search` stamps `retrieved_at` on returned nodes. This helps
+`reflect` identify unused material and leaves ranking unchanged.
+`EPIMEMER_RECORD_RETRIEVAL=false` disables the stamp and makes that
+check less reliable.
 
-A topic node created from a tag stands in every metacontext it is used from,
-so it bridges worlds: a fact from a novel and a fact about real history sit
-one hop apart through it. Filtering the node list alone would leave that
-bridge in the response, so scoping covers every key:
+The visualiser can highlight the nodes a tool returned. Choose a retrieval
+record to dim other nodes. A declared empty result dims everything. A call
+that supplied no node list leaves the view alone. For example, choosing
+a reflection shows its nominees even if it inspected the whole graph.
 
-| Key | Scoped | Unscoped |
-|---|---|---|
-| `nodes` | nodes standing in a named metacontext | every node retrieval reached |
-| `edges` | edges whose **both** endpoints are returned nodes | every edge between returned nodes |
-| `segments` | passages with something extracted from them standing in a named metacontext | every passage that matched |
+The server keeps a limited history of these records, with caps on node IDs
+and response text. A `direct` label here means a tool such as `find_nodes`
+returned a node without ranking it.
 
-A segment stands in no metacontext of its own and is judged by what was
-concluded from it: a passage is in a metacontext exactly when a node
-extracted from it is. A passage nothing was extracted from is therefore
-dropped from a scoped search and kept in an unscoped one.
-
-### Scoping the other read tools
-
-`find_nodes`, `query_graph` and `topic_tree` take the same `metacontexts`
-list, with the same meaning: a union the caller states, no metacontext
-inheriting another, and every id refused unless it resolves in the active
-graph. `query_graph` needs it most: a walk from a topic node created from a
-tag reaches every world that tag was ever applied in.
-
-- **`find_nodes`** returns the nodes standing in a named metacontext. The
-  filter runs before the `limit` cut, so a page is a full page of what was
-  asked for.
-- **`query_graph`** returns the seed whether or not it stands in a named
-  metacontext, because the caller named it by id: that is what makes a topic
-  node created from a tag usable as a starting point. Its neighbours are
-  filtered, and the edges returned are only those between nodes that survived.
-- **`topic_tree`** returns the topic that was named the same way. An ancestor
-  outside the scope is left out and the rest are still ancestors; a subtopic
-  outside it takes its branch with it.
-
-All three label every node they return with the `metacontexts` it stands in,
-as `search` does.
-
----
-
-## 9. The retrieval record
-
-Every tool call that succeeds writes a **retrieval record** into a bounded
-ring in the server process: the node ids the response carried, with their
-provenance and score, and the response text. The id list and the text are
-both capped, and the record says when a cap cut them. The visualiser reads
-these: pick one and it dims everything that retrieval did *not* return. A
-record from a tool that declared no ids changes nothing when picked; a
-declared retrieval that returned nothing dims all.
-
-`retrieved` is the set of node ids **present in the response**, for every
-tool, rather than what the tool looked at: `reflect` scans the whole active
-graph and the agent sees only the nominees, so a reflect record dims
-everything except them. `dev-docs/RETRIEVAL_PROVENANCE.md` has the design.
+[Tool list](../INTEGRATION.md#available-tools) · [User guides](README.md)

@@ -4,6 +4,21 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.8] · 2026-12-22
+
+### Added
+
+- [Explore the history of computing](https://olenive.github.io/epimemer-bevy/)
+  in eight interactive chapters. You can also [download the tour](docs/TOUR.md)
+  and present it offline.
+
+### Changed
+
+- The shorter quickstart walks you through your first memory. Separate guides
+  cover client setup, storage, configuration and graph administration.
+- `epimemer viz fetch` now downloads epimemer-bevy 0.4.0, which includes
+  the tour and its optional 3D view.
+
 ## [0.5.7] · 2026-12-22
 
 ### Changed

@@ -1,187 +1,146 @@
-# Ingest: passages, doubts and the agent's own cut
+# Storing a document
 
-Ingest is two calls. `segment` stores a document and cuts it into passages;
-the agent reads each passage and hands back topics, facts and inferences with
-`store_decomposition`. This page is about the first call: how the server cuts,
-how it says when it doubts its own cut, and how the agent states a better one.
+“We chose SQLite because the app runs on one laptop.” A later reader
+may need both the decision and the reason. Keep them in the same passage
+so the reader can check what the source actually said.
 
-For the tool signatures and parameter lists, see
-[INTEGRATION.md](../INTEGRATION.md#available-tools). For the design and the
-reasons behind it, see `dev-docs/SEGMENTATION.md`.
+Storing a document, or **ingest**, takes two calls. Epimemer saves the
+original and divides it into passages. The agent reads them and records
+claims. Check the passages **before** storing the claims. Once a claim
+cites a passage, that passage becomes part of the evidence.
 
----
+## Example
 
-## 1. What a passage is for
+These examples show MCP arguments in Python notation. Substitute the
+graph you intend to use for `my-project`. First [claim a judge](ATTRIBUTION.md)
+and use the returned `judge_token` as `token` on writes that accept it.
 
-A passage is the unit of provenance. Every claim records the passage it came
-from (`source_id` on the node), and `search` returns the passages its keyword
-arm matched under `segments`, to answer *where did I read that?* rather than
-*what do I believe?* ([RETRIEVAL.md](RETRIEVAL.md)).
+Check `get_metacontexts` for `the-real`. If this graph lacks a
+metacontext for real-world claims, create it once. Repeating this call
+for an existing ID can change its wording.
 
-So a cut decides what a reader will later be shown as the context of a claim.
-A passage that spans two subjects muddies the context of every claim in it,
-and one that separates a sentence from its qualifier can lose a hedge, a date
-or a speaker. Nothing downstream revisits a cut once claims cite it, so the
-time to get it right is before decomposing.
+```python
+create_metacontext(
+    expected_graph="my-project",
+    metacontext_id="the-real",
+    content="The real world",
+)
+```
 
-## 2. How the server cuts
-
-The server cuts by rule and never calls a language model. Two rules are available,
-chosen by `EPIMEMER_SEGMENTATION_STRATEGY` or per call with
-`segmentation_strategy`:
-
-| Strategy | Cuts | Goes wrong on |
-|---|---|---|
-| `paragraph` (default) | at blank lines; a document with none is one passage | a transcript or chat log with no blank lines, a bulleted list with blank lines between items, a long paragraph covering several matters |
-| `semantic` | where the similarity between neighbouring sentences drops sharply | headings, dialogue, tables and code, which the sentence splitter misreads; a document with one abrupt change and no others |
-
-Paragraph cutting is right for most prose. The agent overrides it only when
-there is something to point at: a doubt from the server, or a shape the rules
-cannot see.
-
-## 3. Doubts
-
-After a rule has cut, the server checks the passages for structural signs of a
-poor cut and reports them in the `segment` result as `doubts`, each a
-`{kind, detail}` whose detail names the passages by position:
-
-| Kind | Raised when |
-|---|---|
-| `single_passage` | one passage, and the document runs past 1,200 characters |
-| `fragments` | more than half the passages are under 40 characters, in a cut of at least four |
-| `outsized` | a passage is more than four times the median length, in a cut of at least three |
-| `mid_sentence` | a passage ends without terminal punctuation and the next begins in lower case; a heading or a short single line does not count |
-
-A doubt refuses nothing: the passages are stored either way, and the agent
-re-cuts or carries on. Doubts are separate from `warnings`: a doubt is about
-the server's own cut and never asks for a person. A cut the agent supplied is
-never doubted.
-
-## 4. Stating a cut: anchors
-
-The agent states a cut as **anchors**, one per passage: the text the passage
-begins with, copied exactly from the document.
+Now store the meeting note.
 
 ```python
 segment(
-    content=transcript,
-    cuts=[
-        "INTERVIEWER: Where were you",
-        "INTERVIEWER: Let us turn",
+    expected_graph="my-project",
+    judge_token=token,
+    source="Design meeting",
+    content="We chose SQLite because the app runs on one laptop.",
+)
+```
+
+Check `active_graph` and `doubts` in the result. The ordered `segments`
+list gives each passage's `segment_id` and `char_count`. Read the text
+from your original. Here there is one passage. Use its ID and the
+returned `document_id` in the second call.
+
+```python
+store_decomposition(
+    expected_graph="my-project",
+    judge_token=token,
+    document_id=document_id,
+    metacontext_id="the-real",
+    segments=[
+        {
+            "segment_id": segment_id,
+            "topics": [
+                {
+                    "content": "Database choice",
+                    "description": "How the team chooses storage for the app.",
+                }
+            ],
+            "facts": [
+                {"content": "The team chose SQLite.", "claim_kind": "event"},
+                {"content": "The app runs on one laptop.", "claim_kind": "state"},
+            ],
+        }
     ],
 )
 ```
 
-The server reads them in order:
+Keep the source's statements in `facts` and your own conclusions in
+`inferences`. Leave out uncertain classifications. Supply a
+`confidence_basis` if you give a confidence score. Describe any new tags
+in `tag_descriptions`. Use one [metacontext](../SUMMARY.md#which-world-does-the-answer-describe)
+per call and only dates the document supports.
 
-- The first anchor is found from the start of the document, and every later
-  one from the end of the anchor before it, at its **first occurrence**. To
-  reach a later occurrence of a phrase, lengthen the anchor until that
-  occurrence is the first.
-- Each passage runs from its anchor to the next anchor, and the last to the
-  end of the document. Whitespace around a passage is trimmed, and its span
-  still points at its text exactly.
-- The first anchor must begin the document. Whitespace before it is fine;
-  anything else would belong to no passage, so it is refused rather than
-  dropped.
-- An anchor is at least three words or twelve characters. A shorter one
-  matches too early too often: `WITNESS:` finds that speaker's first turn,
-  wherever it was meant. A heading of one short word, such as `## Fees`, is
-  the usual case that falls short; carry the anchor into the line below it,
-  newline included.
-- One anchor at the start is a valid cut. It says the document is one
-  passage.
+[Search](RETRIEVAL.md) can return both the stored claims and the original
+passages. The claim's `source_id` identifies its passage.
 
-A list with anything wrong in it is refused whole, and nothing is written. The
-refusal names every problem at once: an anchor not found after the one before,
-quoted; an anchor that is too short; a passage left empty; text before the
-first anchor, quoted in part; or no anchors at all.
+## How Epimemer chooses passages
 
-## 5. When to cut, and with which call
+Set `segmentation_strategy` for one call or
+`EPIMEMER_SEGMENTATION_STRATEGY` for the server. Neither strategy calls an LLM.
 
-The procedure:
+| Strategy | Where it splits | Watch for |
+|---|---|---|
+| `paragraph` (default) | Blank lines | Long transcripts without breaks, lists split into fragments |
+| `semantic` | A sharp drop in similarity between adjacent sentences | Dialogue, headings, tables, code or a single abrupt change of subject |
 
-1. Call `segment` as usual.
-2. Read the passages and any `doubts`.
-3. If a doubt is right, or a passage visibly spans two subjects or separates
-   a sentence from what qualifies it, call `resegment` with your own cuts.
-4. Decompose against the passage ids the last call returned.
+The server reports possible problems under `doubts`. Each entry has a
+`kind` and a `detail` identifying the passages. The document is already
+stored. The agent can accept the split or replace it.
 
-For a document you already know the rules will cut badly, pass `cuts` to
-`segment` on the first call instead. `cuts` and `segmentation_strategy`
-answer the same question, so giving both is refused.
-
-Where the cut goes, by the shape of the document:
-
-| Shape | Cut |
+| Kind | Trigger |
 |---|---|
-| Transcripts and dialogue | at speaker turns, keeping a short question with its answer |
-| Contracts and specifications | at clause or numbered-section boundaries, keeping a heading with the text under it |
-| Narrative | at scene changes, never inside a scene |
-| Prose mixed with tables or code | anywhere but between a table or code block and the sentence that introduces it |
-| Chat logs and notes | at changes of subject, not at message boundaries |
+| `single_passage` | One passage longer than 1,200 characters |
+| `fragments` | At least four passages and more than half under 40 characters |
+| `outsized` | At least three passages and one over four times the median length |
+| `mid_sentence` | Missing terminal punctuation followed by a lower-case start, excluding headings and short single lines |
 
-For every shape, a passage is the smallest stretch that stands on its own as
-the context of a claim, and a sentence stays with what qualifies it. When the
-rule's cut is right, leave it.
+## Choosing your own passages
 
-## 6. Re-cutting
+Keep a question with its answer, a heading with its clause, and a table
+with the sentence introducing it. In a chat, start a new passage when
+the subject changes. Keep qualifications with the claims they qualify.
 
-`resegment(document_id, cuts)` replaces the passages of a document that
-`segment` stored. It is allowed only while no claim cites any of them:
+Pass `cuts` to `segment` instead of `segmentation_strategy`, or replace a
+poor split with `resegment`. Each **anchor** is the exact beginning of
+one passage in the document. For example, split a stored transcript at two questions.
 
-- The check and the replacement are one transaction, so a decomposition
-  cannot land between them. Nodes at any status count, retired ones included.
-- Refused, the result says `resegmented: false` and gives the count in
-  `citing_nodes`, and nothing has changed. Once `store_decomposition` has run
-  the passages are provenance and stay as they are. To cut a decomposed
-  document differently, ingest it again as a new document.
-- Accepted, the old passages are **deleted** and the new ones take their
-  place, so the keyword arm of `search` stops returning the old ones. The cut
-  they made is kept on the document (§7).
-
-A re-cut asks for no reason and writes no journal row, so `review` never
-shows one.
-
-## 7. What the document records
-
-Every path that cuts records how it cut in the document's
-`metadata["segmentation"]`:
-
-```json
-{"strategy": "agent", "passages": 2,
- "history": [{"strategy": "paragraph", "passages": 1,
-              "replaced_at": "2026-10-08T12:00:00+00:00",
-              "replaced_by": {"agent_id": "archivist", "digest": "..."}}]}
+```python
+resegment(
+    expected_graph="my-project",
+    judge_token=token,
+    document_id=transcript_id,
+    cuts=["INTERVIEWER: Where were you", "INTERVIEWER: Let us turn"],
+)
 ```
 
-`strategy` is `paragraph`, `semantic` or `agent`. `history` is empty until a
-re-cut, which appends the cut it replaced, oldest first, with when and by
-which judge. A re-cut made with no judge claimed has no `replaced_by` key. A
-document stored without this record gets one on its first re-cut, with the
-passage count it replaced and the strategy left `null`.
+- Start at the first non-whitespace text. One anchor there creates one
+  passage covering the whole document.
+- Use at least three words or twelve characters per anchor. For a short
+  heading, include the newline and the start of the next line.
+- Epimemer takes the first occurrence after the previous anchor. Lengthen
+  repeated text to make the intended occurrence unique.
+- Each passage runs to the next anchor or the end. Surrounding whitespace
+  is trimmed. The stored span points to the exact text.
 
-## 8. What the calls return
+Epimemer skips automatic doubts for your own cuts. Invalid anchors, empty
+passages or an unknown document produce an error before any changes.
 
-`segment`:
+## After a replacement
 
-| Key | Holds |
+| Result | Next step |
 |---|---|
-| `document_id` | the stored document |
-| `active_graph` | the graph it was stored in, to check before decomposing |
-| `segments` | `[{segment_id, char_count}]`, in document order |
-| `doubts` | `[{kind, detail}]`, empty when the cut looks sound or the agent supplied it |
+| `resegmented: true` | Use the new `segments` IDs. The old passages have been deleted. `replaced` counts them. |
+| `resegmented: false` | Check `citing_nodes` and `refused`. The original passages remain. To use different passages, store a new document. |
 
-`resegment`, accepted:
+The check and replacement happen in one transaction. Even a retired
+claim counts as a citation. The document's `metadata["segmentation"]`
+records the current strategy (`paragraph`, `semantic` or `agent`),
+passage count and previous splits in `history`, oldest first. Each
+replacement records when it happened and the judge if known. Older
+documents may have a null previous strategy. These changes stay on the
+document, outside the decision journal.
 
-| Key | Holds |
-|---|---|
-| `resegmented` | `true` |
-| `document_id`, `active_graph` | as for `segment` |
-| `segments` | the new passages, `[{segment_id, char_count}]` |
-| `replaced` | how many passages the re-cut deleted |
-
-`resegment`, refused because claims cite the passages: `resegmented: false`,
-`document_id`, `citing_nodes` and `refused`, a sentence saying what to do
-instead. Malformed cuts and an unknown document come back as an `error`, as a
-malformed `segment` does.
+[Tool list](../INTEGRATION.md#available-tools) · [User guides](README.md)

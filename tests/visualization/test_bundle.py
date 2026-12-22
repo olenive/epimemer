@@ -174,14 +174,14 @@ def test_the_manifest_sits_beside_the_bundle_never_inside_it(tmp_path):
 
 
 def test_the_pinned_release_is_well_formed():
-    assert PINNED_RELEASE.version == "0.3.1"
+    assert PINNED_RELEASE.version == "0.4.0"
     assert PINNED_RELEASE.sha256 == (
-        "a8a967232f1b158848b186361aa0de6bf10ce7e8a4f22d3200ae31598ac2ba05"
+        "947d25d3a60072fafb268c0e82ed2381d15e600e7576331a05cadaa14171e698"
     )
     assert BundleRelease.model_validate(PINNED_RELEASE.model_dump()) == PINNED_RELEASE
     assert release_url(PINNED_RELEASE) == (
         "https://github.com/olenive/epimemer-bevy/releases/download/"
-        "v0.3.1/epimemer-bevy-web-v0.3.1.tar.gz"
+        "v0.4.0/epimemer-bevy-web-v0.4.0.tar.gz"
     )
 
 

@@ -214,9 +214,11 @@ def test_no_retired_terminology_survives_in_the_docs_or_the_code():
 
 
 def test_every_documented_surrealdb_start_names_an_on_disk_path():
-    commands = SURREAL_START.findall(_folded(README.read_text()))
-
-    assert commands, "expected the README to document starting SurrealDB"
+    # The storage guide includes both Docker and native instructions.
+    storage = ROOT / "docs" / "STORAGE.md"
+    commands = SURREAL_START.findall(_folded(storage.read_text()))
+    assert len(commands) >= 2, "expected Docker and native SurrealDB starts in the storage guide"
+    commands.extend(SURREAL_START.findall(_folded(README.read_text())))
     for tail in commands:
         assert "surrealkv:" in tail, (
             "a documented SurrealDB start has no storage path, so it runs "

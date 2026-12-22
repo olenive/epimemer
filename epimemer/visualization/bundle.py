@@ -118,8 +118,8 @@ class InstalledBundle(BaseModel):
 # take the version and the digest from the new release's `.sha256` asset, and
 # try that visualiser against this hub first: the two share a contract.
 PINNED_RELEASE = BundleRelease(
-    version="0.3.1",
-    sha256="a8a967232f1b158848b186361aa0de6bf10ce7e8a4f22d3200ae31598ac2ba05",
+    version="0.4.0",
+    sha256="947d25d3a60072fafb268c0e82ed2381d15e600e7576331a05cadaa14171e698",
 )
 
 
