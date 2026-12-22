@@ -138,11 +138,23 @@ class InProcessEventBus:
         self._actions_numbered += 1
         return f"{self._actions_numbered:012d}"
 
+    @property
+    def has_subscribers(self) -> bool:
+        """Whether any subscriber is currently registered on this bus."""
+        return bool(self._subscriptions)
+
     def _matching(self, event: Event) -> Iterator[tuple[int, EventSubscriber]]:
-        # Gather candidate subscription IDs from indexes
+        if not self._subscriptions:
+            return
+        # Gather candidate subscription IDs from indexes.
         candidate_ids: set[int] = set(self._global_ids)
-        candidate_ids.update(self._category_index.get(event.category, set()))
-        candidate_ids.update(self._type_index.get(type(event), set()))
+        cat_ids = self._category_index.get(event.category)
+        if cat_ids:
+            candidate_ids.update(cat_ids)
+        for cls in type(event).__mro__:
+            type_ids = self._type_index.get(cls)
+            if type_ids:
+                candidate_ids.update(type_ids)
 
         for sub_id in candidate_ids:
             sub = self._subscriptions.get(sub_id)
@@ -151,13 +163,19 @@ class InProcessEventBus:
 
     async def publish(self, event: Event) -> None:
         """Publish an event to all matching subscribers concurrently."""
+        if not self._subscriptions:
+            return
         tasks = [self._safe_call(handler, event) for _, handler in self._matching(event)]
         if tasks:
             await asyncio.gather(*tasks)
 
     def publish_nowait(self, event: Event) -> None:
         """Start delivery now without waiting on a subscriber after a commit."""
-        for _, handler in list(self._matching(event)):
+        if not self._subscriptions:
+            return
+        for sub_id, handler in list(self._matching(event)):
+            if sub_id not in self._subscriptions:
+                continue
             # Run synchronous subscribers immediately. A task that outlives this
             # call must not inherit the caller's turn over the active graph.
             task = asyncio.create_task(
@@ -179,17 +197,36 @@ class InProcessEventBus:
         """
         queues: dict[int, deque[Event]] = defaultdict(deque)
         workers: dict[int, asyncio.Task[None]] = {}
+        active: set[int] = set()
 
-        async def drain(handler: EventSubscriber, queue: deque[Event]) -> None:
-            while queue:
-                await self._safe_call(handler, queue.popleft())
+        async def drain(sub_id: int, handler: EventSubscriber, queue: deque[Event]) -> None:
+            try:
+                while queue:
+                    event = queue.popleft()
+                    if sub_id not in self._subscriptions:
+                        queue.clear()
+                        return
+                    await self._safe_call(handler, event)
+            finally:
+                active.discard(sub_id)
 
         def publish(event: Event) -> None:
-            for sub_id, handler in self._matching(event):
+            if not self._subscriptions:
+                return
+            for sub_id, handler in list(self._matching(event)):
+                if sub_id not in self._subscriptions:
+                    continue
                 queue = queues[sub_id]
                 queue.append(event)
-                if sub_id not in workers or workers[sub_id].done():
-                    workers[sub_id] = asyncio.create_task(drain(handler, queue), eager_start=True)
+                if sub_id not in active:
+                    active.add(sub_id)
+                    task = asyncio.create_task(
+                        drain(sub_id, handler, queue),
+                        eager_start=True,
+                        context=Context(),
+                    )
+                    if not task.done():
+                        workers[sub_id] = task
 
         try:
             yield publish
@@ -198,7 +235,8 @@ class InProcessEventBus:
                 worker.cancel()
             raise
         finally:
-            await asyncio.gather(*workers.values(), return_exceptions=True)
+            if workers:
+                await asyncio.gather(*workers.values(), return_exceptions=True)
 
     def subscribe(
         self,

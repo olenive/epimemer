@@ -653,3 +653,90 @@ async def test_failed_attempt_bookkeeping_keeps_finished_checks(config, monkeypa
                 assert result["stores_since_last_reflect"] == 1
                 assert await storage.get_reflect_counter() == 1
         assert await storage.get_reflect_round() == 0
+
+
+async def test_prerequisite_timeout_records_only_requested_checks(config, monkeypatch):
+    import asyncio
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    storage = InMemoryStorage()
+    config = config.model_copy(update={"tool_timeout_seconds": 0.1})
+    monkeypatch.setattr("epimemer.mcp.server.REFLECT_BUDGET_SHARE", 2)
+    monkeypatch.setattr("epimemer.mcp.tools.detect_contradictions", stalled)
+    async with _session(storage, config) as server:
+        call = await server.call_tool(
+            "reflect", {"expected_graph": "default", "only": ["recurrences"]}
+        )
+        assert "timed out" in json.loads(call.content[0].text)["error"]
+
+    attempt = await storage.get_last_reflect_attempt()
+    assert attempt.outcome == "timed_out"
+    assert attempt.not_reached == ("recurrences",)
+
+
+async def test_selected_reflect_narrows_instead_of_erasing_unresolved_attempt(config, monkeypatch):
+    import asyncio
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    storage = InMemoryStorage()
+    config = config.model_copy(update={"tool_timeout_seconds": 0.25})
+    args = {"expected_graph": "default"}
+
+    async with _session(storage, config) as server:
+        with monkeypatch.context() as patch:
+            patch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+            partial = _result(
+                await server.call_tool(
+                    "reflect",
+                    {**args, "only": ["pending_review", "archival_candidates", "similar_pairs"]},
+                )
+            )
+        assert partial["not_reached"] == ["archival_candidates", "similar_pairs"]
+
+        # Running an unrelated check keeps both unresolved checks standing.
+        _result(await server.call_tool("reflect", {**args, "only": ["pending_review"]}))
+        attempt = await storage.get_last_reflect_attempt()
+        assert attempt.outcome == "partial"
+        assert attempt.not_reached == ("archival_candidates", "similar_pairs")
+
+        # Completing one of the missed checks narrows not_reached to the other.
+        _result(await server.call_tool("reflect", {**args, "only": ["similar_pairs"]}))
+        attempt = await storage.get_last_reflect_attempt()
+        assert attempt.outcome == "partial"
+        assert attempt.not_reached == ("archival_candidates",)
+
+        # Completing the last missed check resolves the attempt.
+        _result(await server.call_tool("reflect", {**args, "only": ["archival_candidates"]}))
+        attempt = await storage.get_last_reflect_attempt()
+        assert attempt.outcome == "completed"
+        assert attempt.not_reached == ()
+
+
+async def test_selected_timeout_preserves_other_unresolved_checks(config, monkeypatch):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from epimemer.storage.protocol import ReflectAttempt
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    storage = InMemoryStorage()
+    await storage.set_last_reflect_attempt(
+        ReflectAttempt(outcome="partial", at=datetime.now(UTC), not_reached=("similar_pairs",))
+    )
+    config = config.model_copy(update={"tool_timeout_seconds": 0.1})
+    monkeypatch.setattr("epimemer.mcp.server.REFLECT_BUDGET_SHARE", 2)
+    monkeypatch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+    async with _session(storage, config) as server:
+        call = await server.call_tool(
+            "reflect", {"expected_graph": "default", "only": ["archival_candidates"]}
+        )
+        assert "timed out" in json.loads(call.content[0].text)["error"]
+    attempt = await storage.get_last_reflect_attempt()
+    assert attempt.outcome == "timed_out"
+    assert attempt.not_reached == ("archival_candidates", "similar_pairs")

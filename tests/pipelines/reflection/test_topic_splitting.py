@@ -100,3 +100,50 @@ def test_large_topic_batches_seed_search_and_assignment(monkeypatch):
     monkeypatch.setattr(splitting, "_euclidean_distance", counted)
     left, right = splitting._bisect(vectors.tolist())
     assert sorted([left, right]) == [list(range(0, 1276, 2)), list(range(1, 1276, 2))]
+
+
+def test_bisect_zero_iterations_returns_single_cluster():
+    vectors = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]
+    assert splitting._bisect(vectors, max_iterations=0) == ([0, 1, 2], [])
+
+
+def test_farthest_pair_outlier_skips_dominated_blocks(monkeypatch):
+    """An outlier must not trigger an O(n^2) scalar fallback over clustered blocks."""
+    rng = np.random.default_rng(7)
+    cluster = rng.normal(scale=0.01, size=(1200, 16))
+    outlier = np.zeros((1, 16))
+    outlier[0, 0] = 1e6
+    matrix = np.vstack([outlier, cluster])
+    vectors = matrix.tolist()
+
+    calls = 0
+
+    def counted(a, b):
+        nonlocal calls
+        calls += 1
+        return _distance(a, b)
+
+    monkeypatch.setattr(splitting, "_euclidean_distance", counted)
+    pair = splitting._farthest_pair(matrix, block=64, vectors=vectors)
+    assert pair[0] == 0
+    assert calls <= len(vectors), f"outlier caused {calls} scalar distance calls"
+
+
+def test_non_finite_and_huge_vectors_are_handled_safely():
+    non_finite = [[0.0, 0.0], [math.nan, 1.0], [1.0, 0.0], [math.inf, 0.0]]
+    assert splitting._farthest_pair(np.asarray(non_finite)) == (0, 1)
+    assert splitting._bisect(non_finite) == ([0, 1, 2, 3], [])
+    assert not splitting.should_split(non_finite)
+
+    huge = [[1e200, 0.0], [1e200, 1e198], [-1e200, 0.0], [-1e200, 1e198]]
+    left, right = splitting._bisect(huge)
+    assert sorted([left, right]) == [[0, 1], [2, 3]]
+    assert splitting.should_split(huge)
+
+
+def test_subnormal_vectors_can_be_scaled_without_overflow():
+    tiny = math.ulp(0.0)
+    vectors = [[tiny], [tiny], [-tiny], [-tiny]]
+    assert splitting._farthest_pair(np.asarray(vectors)) == (0, 2)
+    assert splitting._bisect(vectors) == ([0, 1], [2, 3])
+    assert splitting.should_split(vectors)

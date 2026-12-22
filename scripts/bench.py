@@ -374,12 +374,12 @@ def _decomposition(
 
 
 def _percentile(values: list[float], pct: float) -> float:
-    """Nearest-rank percentile — no interpolation, so a p95 is always a real
+    """Nearest-rank percentile: no interpolation, so a p95 is always a real
     observation rather than a number nothing actually took."""
     if not values:
         return 0.0
     ordered = sorted(values)
-    index = max(0, math.ceil(pct * len(ordered) / 100) - 1)
+    index = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered) / 100) - 1))
     return ordered[index]
 
 
@@ -529,20 +529,21 @@ async def _wire_similarity(storage, *, degree: int, rng) -> int:
     facts = list(await storage.query_nodes(node_type=NodeType.FACT))
     if len(facts) < 2:
         return 0
-    written = 0
+    new_edges: list[NodeEdge] = []
     for fact in facts:
         for partner in rng.sample(facts, min(degree, len(facts))):
             if partner.id == fact.id:
                 continue
-            await storage.store_edge(
+            new_edges.append(
                 NodeEdge(
                     src_id=fact.id,
                     dst_id=partner.id,
                     type=EdgeType.SIMILARITY,
                 )
             )
-            written += 1
-    return written
+    if new_edges:
+        await storage.write_batch_tx(edges=new_edges)
+    return len(new_edges)
 
 
 async def _time_annotations(storage, provider, *, runs: int, rng) -> dict:
@@ -600,16 +601,20 @@ async def _wire_validity(storage, *, share: float, rng) -> int:
         [fact.id for fact in facts], direction="from", edge_type=EdgeType.SOURCED_FROM
     )
     epoch = datetime(2000, 1, 1, tzinfo=UTC)
-    periods: dict[str, tuple[datetime, datetime]] = {}
+    periods: dict[str, tuple[datetime, datetime] | None] = {}
     dated = 0
     for node_edges in edges.values():
         for edge in node_edges:
-            if rng.random() >= share:
-                continue
             if edge.dst_id not in periods:
-                start = epoch + timedelta(days=rng.randrange(0, 3650))
-                periods[edge.dst_id] = (start, start + timedelta(days=365))
-            start, end = periods[edge.dst_id]
+                if rng.random() < share:
+                    start = epoch + timedelta(days=rng.randrange(0, 3650))
+                    periods[edge.dst_id] = (start, start + timedelta(days=365))
+                else:
+                    periods[edge.dst_id] = None
+            period = periods[edge.dst_id]
+            if period is None:
+                continue
+            start, end = period
             edge.validity = [
                 ValidityInterval(
                     start=PreciseInstant(at=start),
@@ -721,8 +726,8 @@ async def _corpus_survival(storage, *, planted_pairs: int, dated_facts: int) -> 
     }
 
 
-async def _time_reflect(storage, provider, *, bus=None) -> dict:
-    """Keep the timing comparable and the graph contents out of the report."""
+async def _run_reflect(storage, provider, *, bus=None) -> tuple[dict, float]:
+    """Run reflect and return the summary dict together with unrounded elapsed ms."""
     start = time.perf_counter()
     result, _ = await reflect(storage, provider, event_bus=bus)
     elapsed = (time.perf_counter() - start) * 1000
@@ -730,11 +735,20 @@ async def _time_reflect(storage, provider, *, bus=None) -> dict:
     missing = [key for key in expected if key not in result]
     if result["partial"] or missing:
         raise RuntimeError(f"Incomplete reflect. Missing lists: {missing}")
-    return {
-        "ms": round(elapsed, 2),
-        "returned": {key: len(result[key]) for key in expected},
-        "truncated": result["truncated"],
-    }
+    return (
+        {
+            "ms": round(elapsed, 2),
+            "returned": {key: len(result[key]) for key in expected},
+            "truncated": result["truncated"],
+        },
+        elapsed,
+    )
+
+
+async def _time_reflect(storage, provider, *, bus=None) -> dict:
+    """Keep the timing comparable and the graph contents out of the report."""
+    timing, _ = await _run_reflect(storage, provider, bus=bus)
+    return timing
 
 
 async def _reflect_phases(storage, provider) -> dict:
@@ -748,17 +762,17 @@ async def _reflect_phases(storage, provider) -> dict:
     This is what makes a phase's share readable on a backend other than the
     in-memory one, without a profiler. Three batched reads are arithmetic in
     process and three round-trips over a network, so a share measured in one
-    place transfers to the other only by accident — and the same subscriber
+    place transfers to the other only by accident, and the same subscriber
     answers in both.
     """
     bus = InProcessEventBus()
     durations: dict[str, float] = {}
 
     async def record(event: TransitionCompleted) -> None:
-        durations[event.transition_name] = round(event.duration_ms, 2)
+        durations[event.transition_name] = event.duration_ms
 
     bus.subscribe(TransitionCompleted, handler=record)
-    timing = await _time_reflect(storage, provider, bus=bus)
+    timing, raw_total = await _run_reflect(storage, provider, bus=bus)
     if tuple(durations) != REFLECT_PHASES:
         raise RuntimeError(f"Unexpected reflect phase sequence: {tuple(durations)}")
     total = timing.pop("ms")
@@ -769,7 +783,10 @@ async def _reflect_phases(storage, provider) -> dict:
         # machine's, and the share is the part that survives being read on
         # another one.
         "phases": {
-            name: {"ms": ms, "share_pct": round(ms / total * 100, 1) if total else None}
+            name: {
+                "ms": round(ms, 2),
+                "share_pct": round(ms / raw_total * 100, 1) if raw_total else None,
+            }
             for name, ms in durations.items()
         },
     }
@@ -1098,6 +1115,22 @@ async def _main(args) -> None:
             )
 
 
+def _parse_sizes(raw: str, parser: argparse.ArgumentParser) -> list[int]:
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        parser.error(f"--n must be a comma-separated list of positive integers, got {raw!r}")
+    sizes: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError:
+            parser.error(f"--n values must be integers, got {part!r}")
+        if value < 1:
+            parser.error(f"--n values must be positive integers, got {value}")
+        sizes.append(value)
+    return sizes
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__.split("\n")[0],
@@ -1233,13 +1266,31 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.segments < 1:
+        parser.error("--segments must be at least 1")
+    if args.facts_per_segment < 0:
+        parser.error("--facts-per-segment cannot be negative")
+    if args.searches < 1:
+        parser.error("--searches must be at least 1")
+    if args.publishers < 0:
+        parser.error("--publishers cannot be negative")
+    if args.similarity_degree < 0:
+        parser.error("--similarity-degree cannot be negative")
+    if not (0.0 <= args.dated_share <= 1.0):
+        parser.error("--dated-share must be between 0.0 and 1.0")
+    if args.duplicate_groups < 0:
+        parser.error("--duplicate-groups cannot be negative")
+    if args.duplicate_size < 0:
+        parser.error("--duplicate-size cannot be negative")
     if args.large_topics < 0:
         parser.error("--large-topics cannot be negative")
+
+    sizes = _parse_sizes(args.n, parser)
     if args.large_topics:
         if args.reflect_bundle is not None:
             parser.error("--large-topics cannot be used with --reflect-bundle")
-        for nodes in args.n.split(","):
-            docs = _document_count(int(nodes), args.segments, args.facts_per_segment)
+        for nodes in sizes:
+            docs = _document_count(nodes, args.segments, args.facts_per_segment)
             segments = docs * args.segments
             items = segments * (args.facts_per_segment + _INFERENCES_PER_SEGMENT)
             if args.large_topics > min(segments, items // 4):

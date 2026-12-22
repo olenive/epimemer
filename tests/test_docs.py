@@ -144,6 +144,7 @@ HUB_FILES = frozenset(
         "tests/mcp/test_retrieval_records.py",
         "tests/mcp/test_retrieval_rpc.py",
         "tests/mcp/test_viz_status.py",
+        "tests/properties/test_viz_and_bench_properties.py",
         "tests/storage/test_storage_parity.py",
     }
 )

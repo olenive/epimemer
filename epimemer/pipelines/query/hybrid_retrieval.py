@@ -47,6 +47,7 @@ from epimemer.core.types import (
     Inference,
     NodeEdge,
     NodeStatus,
+    NodeType,
     Topic,
 )
 from epimemer.embeddings.protocol import EmbeddingProvider
@@ -171,33 +172,31 @@ async def run_vector_search(
     node_type = (
         request.node_types[0] if request.node_types and len(request.node_types) == 1 else None
     )
+    k = max(0, request.k)
 
     start = time.monotonic()
     results = await vector_search(
         query_text=request.query_text,
         embedding_provider=embedding_provider,
         storage=storage,
-        k=request.k,
+        k=k,
         model_id=request.model_id,
         node_type=node_type,
         statuses=request.statuses,
     )
     elapsed_ms = (time.monotonic() - start) * 1000.0
 
-    nodes = [node for node, _score in results]
-    scored = [(node.id, score) for node, score in results]
-
-    # If multiple node_types requested, filter after vector search
+    # Filter both nodes and scored_nodes when multiple node_types are requested,
+    # so fuse_seeds never re-fetches excluded node types from storage.
     if request.node_types and len(request.node_types) > 1:
-        type_classes = set()
-        for nt in request.node_types:
-            if nt.value == "topic":
-                type_classes.add(Topic)
-            elif nt.value == "fact":
-                type_classes.add(Fact)
-            elif nt.value == "inference":
-                type_classes.add(Inference)
-        nodes = [n for n in nodes if type(n) in type_classes]
+        classes = {NodeType.TOPIC: Topic, NodeType.FACT: Fact, NodeType.INFERENCE: Inference}
+        type_classes = tuple(classes[nt] for nt in request.node_types)
+        filtered = [(node, score) for node, score in results if isinstance(node, type_classes)]
+    else:
+        filtered = results
+
+    nodes = [node for node, _score in filtered]
+    scored = [(node.id, score) for node, score in filtered]
 
     return VectorResults(
         request=request,
@@ -219,7 +218,7 @@ async def run_lexical_search(
     hits = await lexical_search(
         storage,
         lexical_query.terms,
-        k=request.k,
+        k=max(0, request.k),
         node_types=request.node_types,
         declared=lexical_query.declared,
         statuses=request.statuses,
@@ -275,9 +274,10 @@ def _fusion_limit(request: QueryRequest) -> int:
     default `{ACTIVE}` nothing can fold — a predecessor is retired by definition
     — so the over-fetch would buy a longer node fetch and nothing else.
     """
+    k = max(0, request.k)
     if request.statuses <= {NodeStatus.ACTIVE}:
-        return request.k
-    return request.k * _LINEAGE_OVERFETCH
+        return k
+    return k * _LINEAGE_OVERFETCH
 
 
 async def fuse_seeds(
@@ -381,8 +381,9 @@ async def collapse_lineage(seeds: Seeds, storage: StorageBackend) -> Seeds:
     # Same rule as `fuse`'s: the cut takes the best `k`, and a protected id that
     # falls outside extends the result rather than displacing anything.
     protected_ids = set(seeds.protected)
-    survivors = kept[: request.k]
-    rescued = [node for node in kept[request.k :] if node.id in protected_ids]
+    limit = max(0, request.k)
+    survivors = kept[:limit]
+    rescued = [node for node in kept[limit:] if node.id in protected_ids]
     nodes = survivors + rescued
 
     kept_ids = {node.id for node in nodes}

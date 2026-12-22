@@ -7,6 +7,8 @@ Covers:
 - Segment validity checks (non-overlapping, full coverage, valid spans)
 """
 
+import math
+
 from petritype import RunContext, Runner
 
 from epimemer.core.types import RawDocument, Segment
@@ -16,10 +18,12 @@ from epimemer.pipelines.segmentation.paragraph_split import (
 )
 from epimemer.pipelines.segmentation.semantic_similarity import (
     SentenceList,
+    SentenceSpan,
     SimilarityScores,
     _cosine_similarity,
     _detect_boundaries,
     _split_into_sentences,
+    detect_boundaries_and_form_segments,
     semantic_similarity_segmentation_net,
 )
 
@@ -150,12 +154,24 @@ class TestCosineSimilarity:
         b = [1.0, 0.0]
         assert _cosine_similarity(a, b) == 0.0
 
+    def test_extreme_scales_do_not_overflow_or_underflow(self):
+        assert math.isclose(_cosine_similarity([1e200, 0.0], [1e200, 0.0]), 1.0)
+        assert math.isclose(_cosine_similarity([1e-200, 0.0], [1e-200, 0.0]), 1.0)
+
 
 class TestBoundaryDetection:
     def test_no_boundaries_uniform_scores(self):
         scores = [0.9, 0.9, 0.9, 0.9]
         boundaries = _detect_boundaries(scores, threshold_factor=1.0)
         assert boundaries == []
+
+    def test_no_boundaries_uniform_scores_with_float_rounding_and_zero_factor(self):
+        assert _detect_boundaries([0.1, 0.1, 0.1], threshold_factor=0.0) == []
+        assert _detect_boundaries([0.3, 0.3, 0.3], threshold_factor=0.0) == []
+
+    def test_non_finite_score_does_not_poison_finite_boundary(self):
+        scores = [0.95, math.nan, 0.93, 0.1, 0.94, math.inf]
+        assert _detect_boundaries(scores, threshold_factor=1.0) == [3]
 
     def test_clear_boundary(self):
         # High similarity within topics, low at boundary
@@ -165,6 +181,21 @@ class TestBoundaryDetection:
 
     def test_empty_scores(self):
         assert _detect_boundaries([]) == []
+
+    async def test_extra_trailing_scores_do_not_raise_index_error(self):
+        text = "Alpha. Beta. Gamma."
+        spans = [
+            SentenceSpan(text=s, start=start, end=end)
+            for s, start, end in _split_into_sentences(text)
+        ]
+        sim_scores = SimilarityScores(
+            source_id="doc-extra",
+            source_content=text,
+            scores=[0.95, 0.95, 0.01, 0.01, 0.01],
+            sentences=spans,
+        )
+        segments = await detect_boundaries_and_form_segments(sim_scores, threshold_factor=0.5)
+        _segments_are_valid(segments, text, "doc-extra")
 
 
 class TestSemanticSimilarityStrategy:

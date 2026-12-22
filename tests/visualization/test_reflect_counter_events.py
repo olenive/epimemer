@@ -69,14 +69,33 @@ class TestEmission:
         inner = InMemoryStorage()
         storage = instrument_storage(inner, bus, default_threshold=2)
         await storage.bump_reflect_counter()
+        received = _recorder(bus)
         monkeypatch.setattr(
             inner, "get_reflect_threshold_override", AsyncMock(side_effect=asyncio.CancelledError)
         )
         with pytest.raises(asyncio.CancelledError):
             await storage.complete_reflect_round()
+        assert received == []
         assert await inner.get_reflect_counter() == 1
         assert await inner.get_reflect_round() == 0
         assert await inner.get_last_reflect_attempt() is None
+
+    async def test_zero_subscribers_skips_threshold_lookup(self, bus, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        inner = InMemoryStorage()
+        storage = instrument_storage(inner, bus, default_threshold=2)
+        lookup = AsyncMock(
+            side_effect=AssertionError("should not query override without listeners")
+        )
+        monkeypatch.setattr(inner, "get_reflect_threshold_override", lookup)
+
+        assert await storage.bump_reflect_counter() == 1
+        await storage.set_reflect_counter(2)
+        await storage.set_reflect_threshold_override(5)
+        completion = await storage.complete_reflect_round()
+        assert (completion.stores_cleared, completion.reflect_round) == (2, 1)
+        lookup.assert_not_awaited()
 
     async def test_setting_an_override_emits_the_new_threshold(self, bus):
         """Otherwise the badge keeps the old denominator until the next store."""

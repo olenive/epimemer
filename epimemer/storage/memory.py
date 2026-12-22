@@ -10,7 +10,7 @@ import copy
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel
@@ -49,6 +49,7 @@ from epimemer.core.types import (
 from epimemer.storage.active_graph import GraphGuard, make_graph_guard
 from epimemer.storage.bm25 import bm25_scores, containment_first
 from epimemer.storage.protocol import (
+    MAX_COUNTER,
     DeferralOverrides,
     EdgeDirection,
     MergeOverrides,
@@ -60,6 +61,7 @@ from epimemer.storage.protocol import (
     next_timeline_version,
     normalize_for_storage,
     require_own_passages,
+    validate_counter,
     validate_graph_name,
 )
 
@@ -88,6 +90,11 @@ def _store[M: BaseModel](model: _M) -> _M:
     — exactly the kind of divergence that lets broken code pass its tests.
     """
     return _copy(normalize_for_storage(model))
+
+
+def _utc_instant(at: datetime) -> datetime:
+    """Normalize a datetime to UTC for ordering; naive datetimes are treated as UTC."""
+    return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
 
 
 def _copy_all[M: BaseModel](models: Iterable[_M]) -> list[_M]:
@@ -1242,9 +1249,9 @@ class InMemoryStorage:
 
     async def relation_verdicts_for(self, label_ids: Sequence[str]) -> Sequence[RelationVerdict]:
         wanted = set(label_ids)
-        return _copy_all(
-            v for v in reversed(self._g.relation_verdicts) if set(v.label_ids) == wanted
-        )
+        matching = [v for v in reversed(self._g.relation_verdicts) if set(v.label_ids) == wanted]
+        matching.sort(key=lambda v: _utc_instant(v.decided_at), reverse=True)
+        return _copy_all(matching)
 
     async def query_relation_verdicts(self) -> Sequence[RelationVerdict]:
         return _copy_all(self._g.relation_verdicts)
@@ -1255,11 +1262,13 @@ class InMemoryStorage:
         return self._g.stores_since_reflect
 
     async def bump_reflect_counter(self) -> int:
+        if self._g.stores_since_reflect >= MAX_COUNTER:
+            raise OverflowError(f"reflect_counter reached maximum value {MAX_COUNTER}")
         self._g.stores_since_reflect += 1
         return self._g.stores_since_reflect
 
     async def set_reflect_counter(self, count: int) -> None:
-        self._g.stores_since_reflect = count
+        self._g.stores_since_reflect = validate_counter(count, name="reflect_counter")
 
     async def get_reflect_threshold_override(self) -> int | None:
         return self._g.reflect_threshold_override
@@ -1271,7 +1280,7 @@ class InMemoryStorage:
         return self._g.reflect_round
 
     async def set_reflect_round(self, round: int) -> None:
-        self._g.reflect_round = round
+        self._g.reflect_round = validate_counter(round, name="reflect_round")
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         # No await between the read and the writes, so nothing else on the
@@ -1279,6 +1288,8 @@ class InMemoryStorage:
         # loop itself.
         g = self._g
         cleared = g.stores_since_reflect
+        if cleared > 0 and g.reflect_round >= MAX_COUNTER:
+            raise OverflowError(f"reflect_round reached maximum value {MAX_COUNTER}")
         g.last_reflect_attempt = completed_reflect_attempt()
         g.stores_since_reflect = 0
         if cleared > 0:
@@ -1297,6 +1308,8 @@ class InMemoryStorage:
         return self._g.stores_since_backup
 
     async def bump_backup_counter(self) -> int:
+        if self._g.stores_since_backup >= MAX_COUNTER:
+            raise OverflowError(f"backup_counter reached maximum value {MAX_COUNTER}")
         self._g.stores_since_backup += 1
         return self._g.stores_since_backup
 
@@ -1306,7 +1319,7 @@ class InMemoryStorage:
         return previous
 
     async def set_backup_counter(self, count: int) -> None:
-        self._g.stores_since_backup = count
+        self._g.stores_since_backup = validate_counter(count, name="backup_counter")
 
     async def get_backup_threshold_override(self) -> int | None:
         return self._g.backup_threshold_override

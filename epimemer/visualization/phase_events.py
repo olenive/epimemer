@@ -100,38 +100,45 @@ async def phase_pipeline(
     token_counts: dict[str, int] = {}
     # Include the time spent announcing the phase, as a subscriber can suspend.
     running: str | None = None
+    failed_exc: tuple[BaseException, str] | None = None
 
     async def phase(name: str, work, *, tokens=None):
-        nonlocal fired, running
+        nonlocal fired, running, failed_exc
         index = transitions.index(name)
         running = name
-        await bus.publish(
-            TransitionFired(
-                pipeline_name=pipeline_name,
-                transition_name=name,
-                input_places=[_place_before(index, transitions)],
+        failed_exc = None
+        try:
+            await bus.publish(
+                TransitionFired(
+                    pipeline_name=pipeline_name,
+                    transition_name=name,
+                    input_places=[_place_before(index, transitions)],
+                )
             )
-        )
-        phase_started = time.perf_counter()
-        result = await work()
-        await bus.publish(
-            TransitionCompleted(
-                pipeline_name=pipeline_name,
-                transition_name=name,
-                output_places=[f"after_{name}"],
-                duration_ms=(time.perf_counter() - phase_started) * 1000,
+            phase_started = time.perf_counter()
+            result = await work()
+            await bus.publish(
+                TransitionCompleted(
+                    pipeline_name=pipeline_name,
+                    transition_name=name,
+                    output_places=[f"after_{name}"],
+                    duration_ms=(time.perf_counter() - phase_started) * 1000,
+                )
             )
-        )
-        token_counts[f"after_{name}"] = tokens(result) if tokens is not None else 0
-        await bus.publish(
-            TokensUpdated(
-                pipeline_name=pipeline_name,
-                place_token_counts=dict(token_counts),
+            fired += 1
+            token_counts[f"after_{name}"] = tokens(result) if tokens is not None else 0
+            await bus.publish(
+                TokensUpdated(
+                    pipeline_name=pipeline_name,
+                    place_token_counts=dict(token_counts),
+                )
             )
-        )
-        running = None
-        fired += 1
-        return result
+            return result
+        except BaseException as exc:
+            failed_exc = (exc, name)
+            raise
+        finally:
+            running = None
 
     try:
         await bus.publish(
@@ -144,11 +151,12 @@ async def phase_pipeline(
         )
         yield phase
     except (Exception, asyncio.CancelledError) as exc:
+        blamed = failed_exc[1] if failed_exc is not None and failed_exc[0] is exc else running
         await bus.publish(
             PipelineFailed(
                 pipeline_name=pipeline_name,
                 error=str(exc) or type(exc).__name__,
-                transition_name=running,
+                transition_name=blamed,
                 transitions_fired=fired,
                 duration_ms=(time.perf_counter() - started) * 1000,
             )

@@ -350,3 +350,37 @@ class TestTheCommandLineReadsIt:
         assert code == 2
         assert "grpah" in captured.err
         assert "Traceback" not in captured.err
+
+
+class TestStrictFileValidation:
+    @pytest.mark.parametrize(
+        ("line", "key"),
+        [
+            ("read_budget_chars = true\n", "read_budget_chars"),
+            ("read_budget_chars = 0\n", "read_budget_chars"),
+            ("read_budget_window_seconds = -5\n", "read_budget_window_seconds"),
+            ("backup_keep = true\n", "backup_keep"),
+            ("backup_keep = 0\n", "backup_keep"),
+            ("tool_timeout_seconds = nan\n", "tool_timeout_seconds"),
+            ("tool_timeout_seconds = inf\n", "tool_timeout_seconds"),
+            ("tool_timeout_seconds = 0\n", "tool_timeout_seconds"),
+            ("importance_step = inf\n", "importance_step"),
+            ("viz_port = 8765.0\n", "viz_port"),
+            ("deferral_first_wait = 0\n", "deferral_first_wait"),
+            ("merge_undo_depth = 0\n", "merge_undo_depth"),
+        ],
+    )
+    def test_strict_types_and_constraints_refuse_without_leaking_values(self, user_file, line, key):
+        user_file.write_text(line)
+
+        with pytest.raises(ConfigFileError) as refused:
+            load_config()
+
+        assert key in str(refused.value)
+
+    @pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+    def test_server_config_rejects_invalid_tool_timeout(self, bad):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            ServerConfig(tool_timeout_seconds=bad)

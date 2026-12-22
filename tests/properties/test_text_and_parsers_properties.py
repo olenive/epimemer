@@ -280,6 +280,151 @@ def test_detect_temporal_expressions_total_exclusive_and_unique(text: str) -> No
     _assert_temporal_expression_invariants(expressions)
 
 
+_MONTH_LIST = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+_ASCII_WORD_FRAG = st.text(
+    alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    min_size=1,
+    max_size=6,
+)
+
+
+@given(
+    _ASCII_WORD_FRAG,
+    st.sampled_from(_MONTH_LIST),
+    st.integers(min_value=1, max_value=28),
+    st.integers(min_value=1000, max_value=2999),
+)
+def test_temporal_embedded_month_names_do_not_match(
+    prefix: str,
+    month: str,
+    day: int,
+    year: int,
+) -> None:
+    """Month names glued to a preceding word (e.g. 'dismay 2024') never invent dates."""
+    assert detect_temporal_expressions(f"note {prefix}{month.lower()} {year}") == []
+    assert detect_temporal_expressions(f"note {prefix}{month.lower()} {day}, {year}") == []
+
+
+@given(
+    st.integers(min_value=100, max_value=299),
+    _ASCII_WORD_FRAG,
+    st.integers(min_value=1, max_value=9),
+    st.integers(min_value=10, max_value=29),
+    st.integers(min_value=1, max_value=28),
+    st.sampled_from(_MONTH_LIST),
+    st.integers(min_value=1000, max_value=2999),
+)
+def test_temporal_glued_decades_centuries_days_and_ranges_do_not_invent_dates(
+    decade_hundreds: int,
+    suffix: str,
+    extra_digit: int,
+    century: int,
+    day: int,
+    month: str,
+    year: int,
+) -> None:
+    """Glued decades, centuries, day digits, and range words refuse partial matches."""
+    assert detect_temporal_expressions(f"timeout {decade_hundreds}0s{suffix}") == []
+    assert detect_temporal_expressions(f"{extra_digit}{century}th century") == []
+    assert detect_temporal_expressions(f"{century}th century{suffix}") == []
+    assert detect_temporal_expressions(f"{suffix}between {year} and {min(year + 5, 2999)}") == []
+
+    # A longer number before a month-year must not invent a day from its trailing digits.
+    prefixed_day = f"id {extra_digit}00{day:02d} {month} {year}"
+    found = detect_temporal_expressions(prefixed_day)
+    assert len(found) == 1
+    assert found[0].text == f"{month} {year}"
+
+
+@given(
+    st.lists(
+        st.one_of(
+            st.builds(
+                lambda y, m, d: f"on {y:04d}-{m:02d}-{d:02d}",
+                st.integers(min_value=1900, max_value=2099),
+                st.integers(min_value=1, max_value=12),
+                st.integers(min_value=1, max_value=28),
+            ),
+            st.builds(
+                lambda m, y: f"in {m} {y}",
+                st.sampled_from(_MONTH_LIST),
+                st.integers(min_value=1900, max_value=2099),
+            ),
+            st.builds(
+                lambda y: f"in {y}",
+                st.integers(min_value=1900, max_value=2099),
+            ),
+        ),
+        min_size=2,
+        max_size=6,
+        unique=True,
+    )
+)
+def test_temporal_expressions_are_ordered_by_document_position(fragments: list[str]) -> None:
+    """Expressions are returned in text appearance order regardless of pattern priority."""
+    text = " ; ".join(fragments)
+    found = detect_temporal_expressions(text)
+    _assert_temporal_expression_invariants(found)
+
+    positions: list[int] = []
+    cursor = 0
+    for expr in found:
+        pos = text.find(expr.text, cursor)
+        assert pos != -1
+        positions.append(pos)
+        cursor = pos + len(expr.text)
+    assert positions == sorted(positions)
+
+
+@given(
+    st.sampled_from(("\u00a0", "\u202f")),
+    st.integers(min_value=1, max_value=28),
+    st.sampled_from(_MONTH_LIST),
+    st.integers(min_value=1000, max_value=2980),
+    st.integers(min_value=1, max_value=30),
+)
+def test_temporal_unicode_nbsp_matches_ascii_spaces(
+    nbsp: str,
+    day: int,
+    month: str,
+    year: int,
+    century: int,
+) -> None:
+    """No-break and narrow no-break spaces resolve identically to ASCII spaces."""
+    ord_suffix = (
+        "th" if 11 <= century % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(century % 10, "th")
+    )
+    samples = (
+        f"{day} {month} {year}",
+        f"{month} {day}, {year}",
+        f"{month} {year}",
+        f"from {year} to {year + 5}",
+        f"{century}{ord_suffix} century",
+    )
+    for ascii_sample in samples:
+        unicode_sample = ascii_sample.replace(" ", nbsp)
+        ascii_found = detect_temporal_expressions(ascii_sample)
+        unicode_found = detect_temporal_expressions(unicode_sample)
+        assert [(e.start, e.end, e.label) for e in unicode_found] == [
+            (e.start, e.end, e.label) for e in ascii_found
+        ]
+        assert len(unicode_found) == 1
+
+
 # --- Name resolution properties ---
 
 

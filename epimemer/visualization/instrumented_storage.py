@@ -96,14 +96,15 @@ class InstrumentedStorage:
 
     async def store_document(self, doc: RawDocument) -> str:
         result = await self._inner.store_document(doc)
-        await self._bus.publish(
-            DocumentStored(
-                graph=self._inner.current_database,
-                document_id=doc.id,
-                content_preview=doc.content[:200],
-                metadata=doc.metadata,
+        if self._bus.has_subscribers:
+            await self._bus.publish(
+                DocumentStored(
+                    graph=self._inner.current_database,
+                    document_id=doc.id,
+                    content_preview=doc.content[:200],
+                    metadata=doc.metadata,
+                )
             )
-        )
         return result
 
     # --- Documents (read) ---
@@ -121,16 +122,17 @@ class InstrumentedStorage:
 
     async def store_segment(self, segment: Segment) -> str:
         result = await self._inner.store_segment(segment)
-        await self._bus.publish(
-            SegmentStored(
-                graph=self._inner.current_database,
-                segment_id=segment.id,
-                source_id=segment.source_id,
-                text_preview=segment.text[:200],
-                span_start=segment.span_start,
-                span_end=segment.span_end,
+        if self._bus.has_subscribers:
+            await self._bus.publish(
+                SegmentStored(
+                    graph=self._inner.current_database,
+                    segment_id=segment.id,
+                    source_id=segment.source_id,
+                    text_preview=segment.text[:200],
+                    span_start=segment.span_start,
+                    span_end=segment.span_end,
+                )
             )
-        )
         return result
 
     # --- Segments (read) ---
@@ -148,13 +150,14 @@ class InstrumentedStorage:
 
     async def store_node(self, node: EpistemicNode) -> str:
         result = await self._inner.store_node(node)
-        graph = self._inner.current_database
-        await self._bus.publish(
-            NodeStored(
-                graph=graph,
-                node=node_to_view(node, graph),
+        if self._bus.has_subscribers:
+            graph = self._inner.current_database
+            await self._bus.publish(
+                NodeStored(
+                    graph=graph,
+                    node=node_to_view(node, graph),
+                )
             )
-        )
         return result
 
     async def get_relation_kind(self, label: str) -> str | None:
@@ -225,13 +228,14 @@ class InstrumentedStorage:
 
     async def store_edge(self, edge: NodeEdge) -> str:
         result = await self._inner.store_edge(edge)
-        graph = self._inner.current_database
-        await self._bus.publish(
-            EdgeStored(
-                graph=graph,
-                edge=edge_to_view(edge, graph),
+        if self._bus.has_subscribers:
+            graph = self._inner.current_database
+            await self._bus.publish(
+                EdgeStored(
+                    graph=graph,
+                    edge=edge_to_view(edge, graph),
+                )
             )
-        )
         return result
 
     async def delete_edge(self, edge_id: str) -> None:
@@ -264,6 +268,8 @@ class InstrumentedStorage:
             judge=judge,
         )
         # Publish only after the atomic operation succeeds.
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         await self._bus.publish(
             NodeStatusChanged(
@@ -311,6 +317,8 @@ class InstrumentedStorage:
             clear_edge_ids=clear_edge_ids,
             judge=judge,
         )
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         await self._bus.publish(
             NodeStatusChanged(
@@ -345,6 +353,8 @@ class InstrumentedStorage:
         judge: JudgeRef | None = None,
     ) -> None:
         await self._inner.set_node_status_tx(nodes, status=status, at=at, edges=edges, judge=judge)
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         for node in nodes:
             await self._bus.publish(
@@ -355,8 +365,10 @@ class InstrumentedStorage:
                     new_status=status.value,
                 )
             )
+        for edge in edges:
+            await self._bus.publish(EdgeStored(graph=graph, edge=edge_to_view(edge, graph)))
         # Archival flips a batch; restore flips it back. Either way it is one
-        # act, whatever it swept up — which is what keeps a 600-node archival
+        # act, whatever it swept up, which is what keeps a 600-node archival
         # run from being 600 log lines.
         if nodes:
             await self._bus.publish(
@@ -365,7 +377,7 @@ class InstrumentedStorage:
                     action_id=self._bus.next_action_id(),
                     verb=verb_for_status(status),
                     subjects=[node.id for node in nodes],
-                    counts={"nodes": len(nodes)},
+                    counts={"nodes": len(nodes), "edges": len(edges)},
                     judged_by=judge,
                 )
             )
@@ -390,6 +402,8 @@ class InstrumentedStorage:
             evidence_edges=evidence_edges,
             judge=judge,
         )
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         await self._bus.publish(NodeStored(graph=graph, node=node_to_view(merged_node, graph)))
         for source in source_nodes:
@@ -435,6 +449,8 @@ class InstrumentedStorage:
             delete_edge_ids=delete_edge_ids,
             judge=judge,
         )
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         for source in source_nodes:
             await self._bus.publish(
@@ -477,7 +493,9 @@ class InstrumentedStorage:
         )
         # The write above is already committed. Event emission is best-effort
         # observability and must never turn a committed write into a reported
-        # failure — otherwise a retrying caller duplicates every node.
+        # failure; otherwise a retrying caller duplicates every node.
+        if not self._bus.has_subscribers:
+            return
         try:
             graph = self._inner.current_database
             for node in nodes:
@@ -546,6 +564,8 @@ class InstrumentedStorage:
             counts=counts,
             judge=judge,
         )
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         await self._bus.publish(
             TimelineStored(graph=graph, timeline=timeline_to_view(timeline, graph))
@@ -587,6 +607,8 @@ class InstrumentedStorage:
         await self._inner.reopen_tx(
             decision, retired_edges=retired_edges, relation_verdicts=relation_verdicts
         )
+        if not self._bus.has_subscribers:
+            return
         graph = self._inner.current_database
         for edge in retired_edges:
             await self._bus.publish(EdgeStored(graph=graph, edge=edge_to_view(edge, graph)))
@@ -641,6 +663,8 @@ class InstrumentedStorage:
             agents=agents,
         )
         # Committed already: emission is best-effort, on `write_batch_tx`'s rule.
+        if not self._bus.has_subscribers:
+            return
         try:
             graph = self._inner.current_database
             for node in nodes:
@@ -694,6 +718,8 @@ class InstrumentedStorage:
         """
         replaced = await self._inner.resegment_tx(document_id, segments, segmentation=segmentation)
         # Committed already: emission is best-effort, on `write_batch_tx`'s rule.
+        if not self._bus.has_subscribers:
+            return replaced
         try:
             graph = self._inner.current_database
             for segment in segments:
@@ -742,14 +768,15 @@ class InstrumentedStorage:
 
     async def store_embedding(self, embedding: EmbeddingRecord) -> str:
         result = await self._inner.store_embedding(embedding)
-        await self._bus.publish(
-            EmbeddingStored(
-                graph=self._inner.current_database,
-                item_id=embedding.item_id,
-                model_id=embedding.model_id,
-                dimensions=len(embedding.vector),
+        if self._bus.has_subscribers:
+            await self._bus.publish(
+                EmbeddingStored(
+                    graph=self._inner.current_database,
+                    item_id=embedding.item_id,
+                    model_id=embedding.model_id,
+                    dimensions=len(embedding.vector),
+                )
             )
-        )
         return result
 
     # --- Embeddings (read) ---
@@ -809,12 +836,14 @@ class InstrumentedStorage:
 
     async def store_timeline(self, timeline: Timeline) -> str:
         timeline_id = await self._inner.store_timeline(timeline)
-        await self._bus.publish(
-            TimelineStored(
-                graph=self._inner.current_database,
-                timeline=timeline_to_view(timeline, self._inner.current_database),
+        if self._bus.has_subscribers:
+            graph = self._inner.current_database
+            await self._bus.publish(
+                TimelineStored(
+                    graph=graph,
+                    timeline=timeline_to_view(timeline, graph),
+                )
             )
-        )
         return timeline_id
 
     async def get_timeline(self, timeline_id: str) -> Timeline | None:
@@ -895,10 +924,12 @@ class InstrumentedStorage:
     async def _publish_reflect_state(self, count: int) -> None:
         """Announce reflection pressure for the active graph.
 
-        Emitted on every write that can move either number — both counter
-        mutations and a threshold change — because a viewer updated on stores
+        Emitted on every write that can move either number (both counter
+        mutations and a threshold change), because a viewer updated on stores
         alone would show the right count against a stale denominator.
         """
+        if not self._bus.has_subscribers:
+            return
         await self._bus.publish(self._reflect_state(count, await self._reflect_threshold()))
 
     async def get_reflect_counter(self) -> int:
@@ -918,7 +949,8 @@ class InstrumentedStorage:
 
     async def set_reflect_threshold_override(self, threshold: int | None) -> None:
         await self._inner.set_reflect_threshold_override(threshold)
-        await self._publish_reflect_state(await self._inner.get_reflect_counter())
+        if self._bus.has_subscribers:
+            await self._publish_reflect_state(await self._inner.get_reflect_counter())
 
     async def get_reflect_round(self) -> int:
         return await self._inner.get_reflect_round()
@@ -929,11 +961,14 @@ class InstrumentedStorage:
         await self._inner.set_reflect_round(round)
 
     async def complete_reflect_round(self) -> ReflectCompletion:
+        if not self._bus.has_subscribers:
+            return await self._inner.complete_reflect_round()
         # A cancelled threshold read must leave the round and its counter intact.
-        event = self._reflect_state(0, await self._reflect_threshold())
+        threshold = await self._reflect_threshold()
         completion = await self._inner.complete_reflect_round()
-        # A slow subscriber must not turn a committed round into a timeout.
-        self._bus.publish_nowait(event)
+        # Build the event after the commit succeeds; a slow subscriber must not
+        # turn a committed round into a timeout.
+        self._bus.publish_nowait(self._reflect_state(0, threshold))
         return completion
 
     async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
@@ -1104,13 +1139,14 @@ class InstrumentedStorage:
     async def switch_database(self, database: str) -> None:
         previous = self._inner.current_database
         await self._inner.switch_database(database)
-        await self._bus.publish(
-            GraphSwitched(
-                graph=database,
-                previous_graph=previous,
-                new_graph=database,
+        if self._bus.has_subscribers:
+            await self._bus.publish(
+                GraphSwitched(
+                    graph=database,
+                    previous_graph=previous,
+                    new_graph=database,
+                )
             )
-        )
 
     async def delete_database(self, database: str) -> None:
         await self._inner.delete_database(database)

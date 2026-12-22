@@ -26,6 +26,9 @@ async def vector_search(
     takes the same set, so the two seed routes cannot disagree about whether a
     node exists.
     """
+    if k <= 0:
+        return []
+
     resolved_model_id = model_id or embedding_provider.model_id
 
     # Embed the query text
@@ -40,12 +43,11 @@ async def vector_search(
         node_type=node_type,
         statuses=statuses,
     )
+    if not search_results:
+        return []
 
-    # Fetch the actual nodes for each result
-    results: list[tuple[EpistemicNode, float]] = []
-    for item_id, score in search_results:
-        node = await storage.get_node(item_id)
-        if node is not None:
-            results.append((node, score))
-
-    return results
+    # Fetch all matching nodes in a single batch while preserving score order
+    nodes_by_id = await storage.get_nodes([item_id for item_id, _ in search_results])
+    return [
+        (nodes_by_id[item_id], score) for item_id, score in search_results if item_id in nodes_by_id
+    ]

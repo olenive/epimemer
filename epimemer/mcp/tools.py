@@ -3171,19 +3171,41 @@ async def list_sources(
             if e.kind == "attribution":
                 counts[node_id] = counts.get(node_id, 0) + 1
 
-    sources = []
-    result = {"sources": sources}
-    for dst_id, count in sorted(counts.items(), key=lambda kv: -kv[1]):
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    truncated = False
+    if not needle and max_results is not None and len(ordered) > max_results:
+        ordered = ordered[:max_results]
+        truncated = True
+
+    docs: dict[str, RawDocument] = {}
+    non_doc_ids: list[str] = []
+    for dst_id, _ in ordered:
         doc = await storage.get_document(dst_id)
-        node = await storage.get_node(dst_id)
-        name = (doc.source if doc and doc.source else None) or (node.content if node else dst_id)
+        if doc is not None:
+            docs[dst_id] = doc
+        else:
+            non_doc_ids.append(dst_id)
+    nodes = await storage.get_nodes(non_doc_ids) if non_doc_ids else {}
+
+    sources = []
+    result: dict = {"sources": sources}
+    for dst_id, count in ordered:
+        doc = docs.get(dst_id)
+        if doc is not None:
+            name = doc.source or dst_id
+            kind = "document"
+        else:
+            node = nodes.get(dst_id)
+            name = node.content if node else dst_id
+            kind = "entity" if node else "unknown"
         if needle and needle not in name.casefold():
             continue
         if len(sources) == max_results:
-            result["truncated"] = True
+            truncated = True
             break
-        kind = "document" if doc else ("entity" if node else "unknown")
         sources.append({"id": dst_id, "name": name, "kind": kind, "node_count": count})
+    if truncated:
+        result["truncated"] = True
 
     # Documents among these are not graph nodes and simply never match one in
     # the dashboard; the entity topics are, and are the reason this declares.
@@ -3226,50 +3248,59 @@ async def list_relations(
             continue
         counts[(e.label or "", e.kind)] = counts.get((e.label or "", e.kind), 0) + 1
 
+    if not counts:
+        return {"relations": []}, ResponseMeta(nodes_returned=0)
+
+    page = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_results]
+
     # The vocabulary in one read rather than one per label, and the join is
     # left-outer on purpose: a label with no record is a graph nobody has
     # described since labels gained records, not an error, and it answers exactly as it
-    # did before — with an empty description and no verdicts.
+    # did before, with an empty description and no verdicts.
     labels = await storage.query_relation_labels()
     described = {(rl.name, rl.kind): rl.description for rl in labels}
 
     # Verdicts read whole and grouped onto both sides of their pair in memory:
     # the table is structurally small (at most two rows per pair), and ids
-    # resolve to names here because the row stores record ids — the name is
-    # what the reader recognises, the id is what suppression is keyed on.
+    # resolve to names here because the row stores record ids.
     names_by_id = {rl.id: rl.name for rl in labels}
     ids_by_name = {(rl.name, rl.kind): rl.id for rl in labels}
-    verdict_rows = await storage.query_relation_verdicts()
-    # The judge as the user knows them: a name where the registry holds
-    # one, the recorded id where it does not — which is what an unregistered
-    # judge is called.
-    judge_names = (
-        {
-            alias: agent_name(agent)
-            for agent in live_agents(await storage.list_agents())
-            for alias in agent_aliases(agent)
-        }
-        if any(v.judged_by for v in verdict_rows)
-        else {}
-    )
+    page_label_ids = {label_id for key, _ in page if (label_id := ids_by_name.get(key)) is not None}
     verdicts_by_label: dict[str, list[dict]] = {}
-    for v in sorted(verdict_rows, key=lambda row: row.decided_at, reverse=True):
-        if len(v.label_ids) != 2:
-            continue
-        for this_id, other_id in (v.label_ids, list(reversed(v.label_ids))):
-            verdicts_by_label.setdefault(this_id, []).append(
-                {
-                    "with": names_by_id.get(other_id, other_id),
-                    "verdict": v.verdict,
-                    "because": v.because,
-                    "judged_by": (
-                        judge_names.get(v.judged_by.agent_id, v.judged_by.agent_id)
-                        if v.judged_by
-                        else None
-                    ),
-                    "decided_at": v.decided_at.isoformat(),
-                }
-            )
+    if page_label_ids:
+        verdict_rows = [
+            v
+            for v in await storage.query_relation_verdicts()
+            if len(v.label_ids) == 2 and any(lid in page_label_ids for lid in v.label_ids)
+        ]
+        # The judge as the user knows them: a name where the registry holds
+        # one, the recorded id where it does not.
+        judge_names = (
+            {
+                alias: agent_name(agent)
+                for agent in live_agents(await storage.list_agents())
+                for alias in agent_aliases(agent)
+            }
+            if any(v.judged_by for v in verdict_rows)
+            else {}
+        )
+        for v in sorted(verdict_rows, key=lambda row: row.decided_at, reverse=True):
+            for this_id, other_id in (v.label_ids, list(reversed(v.label_ids))):
+                if this_id not in page_label_ids:
+                    continue
+                verdicts_by_label.setdefault(this_id, []).append(
+                    {
+                        "with": names_by_id.get(other_id, other_id),
+                        "verdict": v.verdict,
+                        "because": v.because,
+                        "judged_by": (
+                            judge_names.get(v.judged_by.agent_id, v.judged_by.agent_id)
+                            if v.judged_by
+                            else None
+                        ),
+                        "decided_at": v.decided_at.isoformat(),
+                    }
+                )
 
     relations = [
         {
@@ -3279,9 +3310,9 @@ async def list_relations(
             "description": described.get((label, kind), ""),
             "verdicts": verdicts_by_label.get(ids_by_name.get((label, kind), ""), []),
         }
-        for (label, kind), c in sorted(counts.items(), key=lambda kv: -kv[1])[:max_results]
+        for (label, kind), c in page
     ]
-    result = {"relations": relations}
+    result: dict = {"relations": relations}
     if len(relations) < len(counts):
         result["truncated"] = True
     meta = ResponseMeta(nodes_returned=len(relations))
@@ -4765,6 +4796,7 @@ class ReflectProgress(BaseModel):
     running: str | None = None
     finished: int = 0
     planned: tuple[str, ...] = ()
+    selected: tuple[str, ...] = ()
 
 
 # Cleanup first, then the measured order on the exported graph. Recurrences
@@ -4796,6 +4828,40 @@ def reflect_selection(only: list[str] | None) -> list[str]:
         reason = "Unknown result lists: " + ", ".join(unknown) if unknown else "Empty selection"
         raise ValueError(f"{reason}. Choose from {', '.join(valid)}.")
     return [key for key in lists if key in only]
+
+
+def next_reflect_attempt(
+    prior: ReflectAttempt | None,
+    *,
+    only: list[str] | None,
+    partial: bool,
+    not_reached: Sequence[str],
+    now: datetime,
+) -> ReflectAttempt:
+    """Compute the stored attempt after a partial or selective reflect pass.
+
+    A selective pass that completes does not erase an earlier unresolved pass
+    unless it covers every check that pass missed. When it covers a subset,
+    `not_reached` narrows to the remaining checks.
+    """
+    canonical = [key for _, key in REFLECT_CHECKS]
+    if partial:
+        if only is None or prior is None or prior.outcome == "completed":
+            return ReflectAttempt(outcome="partial", at=now, not_reached=tuple(not_reached))
+        finished = set(reflect_selection(only)) - set(not_reached)
+        still_missing = {key for key in prior.not_reached if key not in finished} | set(not_reached)
+        ordered = tuple(key for key in canonical if key in still_missing)
+        return ReflectAttempt(outcome="partial", at=now, not_reached=ordered)
+
+    if only is None or prior is None or prior.outcome == "completed":
+        return ReflectAttempt(outcome="completed", at=now)
+    if not prior.not_reached:
+        return prior
+    completed = set(reflect_selection(only))
+    remaining = tuple(key for key in prior.not_reached if key not in completed)
+    if not remaining:
+        return ReflectAttempt(outcome="completed", at=now)
+    return ReflectAttempt(outcome=prior.outcome, at=prior.at, not_reached=remaining)
 
 
 def _stalled_reflect_advice(missing: Sequence[str], *, conditional: bool = False) -> str:
@@ -5242,6 +5308,7 @@ async def reflect(
         for phase, key in REFLECT_CHECKS
         if key in selected or (key == "contradictions" and "recurrences" in selected)
     ]
+    progress.selected = tuple(selected)
     progress.planned = tuple(key for _, key in plan)
     result = {}
     cut_short = None
