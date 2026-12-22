@@ -39,6 +39,7 @@ PG_PORT ?= 5433
 PG_PASSWORD ?= epimemer
 PG_DSN ?= postgresql://postgres:$(PG_PASSWORD)@127.0.0.1:$(PG_PORT)/postgres
 BENCH_N ?= 100,1000
+BENCH_ARGS ?=
 
 .PHONY: test test-integration test-postgres bench
 
@@ -61,11 +62,11 @@ pull-surreal pull-postgres:
 	esac; \
 	docker pull "$$mirror" && echo "$(IMAGE_VAR)=$$mirror" >> "$$GITHUB_ENV"
 
-# Measurements, not assertions: run on demand, never in CI. Set
-# EPIMEMER_BENCH_URL to add a real SurrealDB backend alongside mem://.
-# BENCH_N overrides the sizes, e.g. `make bench BENCH_N=100,1000,10000`.
+# Run on demand. Set EPIMEMER_BENCH_URL or EPIMEMER_BENCH_POSTGRES_DSN
+# for disposable servers. Use BENCH_ARGS for other benchmark options.
+# Example: make bench BENCH_N=2000,4000 BENCH_ARGS="--sqlite --reflect-phases"
 bench:
-	uv run python scripts/bench.py --n $(BENCH_N)
+	@uv run --no-sync python scripts/bench.py --n $(BENCH_N) $(BENCH_ARGS)
 
 # The port check earns its place: a process that accepts connections and never
 # replies — usually a stale colima/lima ssh forward — makes docker's publish

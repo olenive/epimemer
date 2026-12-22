@@ -30,66 +30,64 @@ with unchanged controls is trustworthy and a cross-run comparison is not.
 - **Absolute SurrealDB figures are soft.** They move with whatever else the
   machine is doing; the shapes and the ratios are the durable part.
 
-**Machine:** Apple M4 Max, macOS 26.4.1, arm64, Python 3.14.0.
-**SurrealDB:** `surrealdb/surrealdb:latest start … memory`, loopback
-container.
-
----
-
 ## Where things stand
 
-Measured at 2,000, 4,000 and 8,000 nodes, templated corpus, mock embeddings,
-recorded 2026-08-11:
+On 21 December 2026 we ran the working tree with the bounded reads changes
+on an Apple M4 Max, macOS 27.2.1 and Python 3.14.10. SurrealDB 4.0.1 ran in
+memory and PostgreSQL 17.12 used its default storage. Both ran in local containers.
+SQLite used a fresh directory for each size.
 
-| Nodes | Backend | ingest (docs/min) | search p50 | `list_sources` | `reflect` |
-|---|---|---|---|---|---|
-| 2,000 | memory | 18,487 | 45.1 ms | 31 ms | 197 ms |
-| 4,000 | memory | 18,805 | 88.5 ms | 64 ms | 365 ms |
-| 8,000 | memory | 18,171 | 177.0 ms | 149 ms | 780 ms |
-| 2,000 | SurrealDB | 3,878 | 230.0 ms | 258 ms | 819 ms |
-| 4,000 | SurrealDB | 3,750 | 355.3 ms | 514 ms | 2,051 ms |
-| 8,000 | SurrealDB | 3,730 | 581.8 ms | 1,034 ms | 5,696 ms |
+The scaling run uses the templated corpus and mock embeddings. Times are in
+**milliseconds**. Search shows the median and the 19th fastest of 20 calls.
+We timed `list_sources` and `reflect` once each. These are direct function
+calls. MCP adds response formatting and enforces a time limit.
 
-### The 30 s crossings
+| Backend | Nodes | Docs/min | Search p50 | Search p95 | `list_sources` | `reflect` |
+|---|---:|---:|---:|---:|---:|---:|
+| Memory | 2,000 | 6,943 | 101.8 | 103.5 | 33.0 | 242.9 |
+| Memory | 4,000 | 7,062 | 196.1 | 199.7 | 66.9 | 559.5 |
+| Memory | 8,000 | 7,100 | 375.7 | 386.8 | 174.9 | 1,241.8 |
+| SQLite | 2,000 | 6,432 | 63.1 | 67.2 | 18.8 | 175.5 |
+| SQLite | 4,000 | 6,619 | 120.8 | 130.7 | 39.2 | 351.7 |
+| SQLite | 8,000 | 5,621 | 245.4 | 319.5 | 103.0 | 846.5 |
+| SurrealDB | 2,000 | 1,445 | 194.5 | 229.8 | 295.4 | 795.8 |
+| SurrealDB | 4,000 | 1,663 | 230.5 | 247.2 | 589.4 | 1,638.6 |
+| SurrealDB | 8,000 | 1,523 | 332.9 | 385.6 | 1,244.3 | 3,377.5 |
+| PostgreSQL | 2,000 | 3,425 | 142.0 | 159.2 | 93.5 | 321.7 |
+| PostgreSQL | 4,000 | 3,618 | 233.9 | 240.8 | 157.1 | 666.8 |
+| PostgreSQL | 8,000 | 3,666 | 423.5 | 473.3 | 368.9 | 1,373.9 |
 
-`EPIMEMER_TOOL_TIMEOUT_SECONDS` defaults to 30 s, so "crossing" means *the
-tool call fails*, not *feels slow*. Fitted over three sizes, which is enough
-to rank the operations and not enough to trust a third digit.
+### What the 30-second limit means
 
-| Operation | in-memory | SurrealDB (loopback) | exponent (mem / surreal) |
-|---|---|---|---|
-| `search` | ~1.5M | ~2.9M | 0.99 / 0.67 |
-| `list_sources` | ~870,000 | ~230,000 | 1.13 / 1.00 |
-| **`reflect`** | **~320,000** | **unknown** | 0.99 / 1.40 |
-| ingest | not reachable | not reachable | flat |
+In this workload each topic has three items. Split detection needs at least
+four, so these rows tell us little about a graph with a few very large topics.
+On one such graph, with 3,304 nodes and 23,017 edges, `reflect` timed out on
+every attempt. We measured a later [copy of that graph](#timing-reflect-on-an-exported-graph)
+before and after the change. Node count alone cannot
+predict when a call will hit the limit.
 
-On 21 December 2026, `reflect` timed out after 30 seconds on every attempt
-on a SurrealDB graph with 3,304 nodes and 23,017 edges. The templated graph
-with mock embeddings took about two seconds at 4,000 nodes. These runs give
-no reliable node count at which a real graph will reach the limit.
+### Where ingest slowed down
 
-**Fit over at least three sizes spanning 4×, or report the measurements
-without a crossing.** A two-point fit reads fixed setup cost as curvature,
-inflates the exponent and understates the crossing.
+We ran each version three times in memory with 200 documents, 4,000 nodes,
+17,000 edges and mock embeddings. The table gives median throughput.
 
-**`reflect` is quadratic in principle and does not look it yet.** Both pair
-phases compare every pair, so the work is O(N²); at these sizes it happens
-inside two matrix products whose constant is small enough that the linear
-costs (reading the vectors, walking the edges) still dominate. Expect the
-exponent to climb toward 2 well beyond 8,000 nodes.
+| Epimemer | Petritype | Docs/min |
+|---|---|---:|
+| 0.5.3 | 0.5.0 | 11,900 |
+| 0.5.4 | 0.7.0 | 7,332 |
+| 0.5.5 | 0.7.0 | 7,432 |
+| Working tree | 0.7.0 | 7,335 |
 
-**The crossings are time only.** `reflect` allocates about 580 bytes per
-*surviving* pair. The synthetic corpus produces almost none, so these figures
-cannot show memory failing before the timeout. Real prose survives at about
-0.01% (below), which projects to about 3 MB at 10,000 facts, and the
-nomination cap truncates the lists downstream anyway.
+The drop came with the pipeline changes in 0.5.4. In separate timed runs,
+executing the edge creation pipeline for those 200 documents went from
+77 to 534 ms and segmentation from 18 to 117 ms. Batch writes went from
+498 to 507 ms. The August benchmark built only 13,000 edges at this size,
+so it gives a different workload.
 
----
+## Earlier measurements of individual operations
 
-## What each operation's cost is made of
-
-**Ingest is not a problem.** Flat across every size measured on both
-backends.
+The following experiments used the code available at the time. The scaling
+table above gives current timings.
 
 **The exact-content lookup on the write path needs its index named**
 (`CONTENT_LOOKUP` in `surrealdb_adapter.py` says why):
@@ -104,9 +102,6 @@ The index's write cost is +4.6% on a 3,000-node seed, inside run-to-run
 spread, cheap enough that ingest affords one such lookup per fact, which is
 what the verbatim-recurrence check needs.
 
-**`search` is the cheapest of the three, on both backends.** In-memory it is
-linear; on SurrealDB it is close to flat.
-
 **In-memory endpoint indexes cost about 102 bytes per edge** (3.2 MiB at
 32,500 edges), roughly what the `edges` dict's own table and keys cost.
 
@@ -117,19 +112,9 @@ rather than redundancy, done as block-wise matrix products, and batching the
 storage reads buys nothing there (1.03 to 1.10×, noise). On SurrealDB it is
 payload.
 
-At 4,000 nodes `reflect` is 2,032 ms, of which 1,840 ms is inside 87 queries,
-21 ms each, because those queries move whole tables: 894 ms for the two
-`get_embeddings_for_items` calls that fetch every fact and topic vector,
-430 ms of edges, 349 ms of nodes. Pairwise comparison needs the vectors, 384
-floats each, so reducing this means moving the comparison to the server or
-keeping vectors across calls.
-
-Several phases issue the same untyped scan of the active nodes, one batched
-call each, so the payload multiplies while the round-trip count stays flat.
-A memo for it is safe only because `reflect`
-writes nothing (`TestReflectWritesNothing`), must be lazy so each fetch stays
-attributed to the phase that first needs it, and belongs on the storage
-handle.
+In an earlier 4,000-node run, `reflect` spent 1,840 of 2,032 ms inside 87
+queries. Reading fact and topic vectors took 894 ms, edges took 430 ms and
+nodes took 349 ms. The first phase to use shared data pays for reading it.
 
 ### What the soundness check and boundary proposals add to `reflect`
 
@@ -342,74 +327,58 @@ Embedding on its own, texts per second, 12-word sentences:
 Batching is worth 14× to 34×, all of it won by 32. The mock is flat, which
 makes it the right baseline.
 
-### Where `reflect`'s time goes, and what a networked backend changes
+### Timing `reflect` on an exported graph
 
-To time an existing graph, run
-`uv run --no-sync python scripts/bench.py --reflect-bundle PATH --real-embeddings`
-on an exported copy. The script imports it into a temporary SQLite directory
-and rebuilds the vectors before timing one `reflect`. The timings describe
-SQLite on this machine.
+On 21 December 2026 we imported the same export into temporary SQLite and
+SurrealDB stores. It held 3,790 nodes, 3,298 of them active, and 23,092
+edges. We timed one full pass per version and backend after rebuilding
+the vectors with `all-MiniLM-L6-v2`. All twelve phases ran.
 
-On 21 December 2026, we timed an exported graph on SQLite with
-`all-MiniLM-L6-v2`. The export held 3,790 nodes, 3,298 of them active, and
-23,092 edges. `reflect` took 38.86 seconds. Split detection alone took 38.40
-seconds (98.8%). This run exceeded the 30-second limit on SQLite. The earlier
-SurrealDB timeout was on a slightly different version of the graph.
+| Backend | 0.5.5 total | Working tree total | Split detection on 0.5.5 | Split detection on working tree |
+|---|---:|---:|---:|---:|
+| SQLite | 39.28 s | 1.00 s | 38.84 s | 0.49 s |
+| SurrealDB | 39.73 s | 3.31 s | 37.90 s | 0.70 s |
 
-| Phase | Time (ms) |
-|---|---:|
-| topic_consolidation | 9.35 |
-| split_detection | 38402.94 |
-| enrichment_scan | 1.14 |
-| contradiction_detection | 131.02 |
-| recurrence_detection | 0.21 |
-| soundness_check | 15.15 |
-| inference_merge_nomination | 15.65 |
-| similar_inference_nomination | 11.61 |
-| boundary_proposals | 29.93 |
-| pending_review | 168.04 |
-| archival_nomination | 45.71 |
-| relation_consolidation | 21.88 |
-| **Total including other work** | **38857.10** |
+The two largest topics held 1,222 and 1,276 items. In a separate profile,
+choosing the two most distant vectors for those topics took 33.78 seconds.
+Embedding the material for all four topics took 2.54 seconds. The new code compares vectors
+in blocks and reuses stored embeddings.
 
-In a separate run, choosing the two most distant vectors to start each split
-took 33.78 seconds for the two largest topics alone. Those topics had 1,222
-and 1,276 items. Embedding all 2,540 items across four topics took 2.54
-seconds. The whole call took 38.93 seconds.
+We also compared the full results on SQLite with the nomination cap raised
+above the number of results. Every nomination matched in content and order.
+Both versions evaluated four topics and proposed no splits. They assigned
+every item to the same cluster, even though the stored and freshly computed
+vectors differed.
 
-On the same copy, after reusing stored vectors and comparing vectors in
-blocks, `reflect` took 1.05 seconds. Split detection took 0.51 seconds.
-The call made no embedding requests and returned the same number of
-nominations in every list. The order of the checks changed, so the first
-check to use shared data now pays for reading it.
+### A repeatable test with large topics
 
-`--reflect-phases` runs a second, watched `reflect` and reports each phase's
-share. 2,400 nodes, templated, mock embeddings, recorded 2026-08-30, before
-`similar_inference_nomination` was a phase; `enrichment_scan` and
-`recurrence_detection` take the remainder:
+`--large-topics 2` adds topic links after ingest and keeps the original
+links. With 3,300 nodes, the diverse corpus and real embeddings, we measured
+1,238 and 1,237 items in the two topics. The watched in-memory pass took
+1.15 seconds, including 0.55 seconds for split detection.
+The generated graph approximates the topic sizes without using private data.
 
-| phase | in-memory | SurrealDB |
-|---|---|---|
-| topic_consolidation | 7.7% | 11.8% |
-| split_detection | 14.8% | 15.6% |
-| contradiction_detection | 19.4% | **30.7%** |
-| soundness_check | 8.3% | 6.6% |
-| inference_merge_nomination | 4.9% | 4.0% |
-| boundary_proposals | 7.8% | 3.8% |
-| pending_review | 9.6% | 6.5% |
-| archival_nomination | 14.8% | 16.7% |
-| relation_consolidation | 11.4% | 4.1% |
-| **total** | 308 ms | 1,466 ms |
+### Phase timings on the templated corpus
 
-Whole-operation ratios at this size: ingest 6.0×, `reflect` 4.8×, and reading
-the fact vectors 12.8× (26 ms to 334 ms). What grows over a network is
-`contradiction_detection`; what shrinks is every CPU-bound phase.
+`--reflect-phases` times a second pass and records each phase. The table
+shows milliseconds at 4,000 nodes with mock embeddings. The totals include
+work outside the phases.
 
-**A phase share is evidence about the shape of a run, not about a function.**
-A run charged 58 ms to `soundness_check` on a near-duplicate corpus against
-25 ms undated, across three seeds, while `find_unsound_inferences` timed on
-its own costs 22.8 ms and 23.0 ms: the difference was the garbage collector.
-Where a share is surprising, time the function on its own.
+| Phase | Memory | SQLite | SurrealDB | PostgreSQL |
+|---|---:|---:|---:|---:|
+| `pending_review` | 44.9 | 41.1 | 69.1 | 75.5 |
+| `archival_nomination` | 75.8 | 45.8 | 269.1 | 105.0 |
+| `enrichment_scan` | 53.5 | 33.0 | 177.8 | 56.7 |
+| `topic_consolidation` | 43.8 | 32.5 | 185.3 | 70.5 |
+| `similar_inference_nomination` | 79.5 | 34.6 | 262.0 | 65.9 |
+| `soundness_check` | 37.9 | 21.2 | 92.7 | 59.4 |
+| `inference_merge_nomination` | 22.7 | 13.1 | 39.8 | 21.8 |
+| `relation_consolidation` | 37.0 | 38.2 | 56.0 | 38.8 |
+| `boundary_proposals` | 33.4 | 17.9 | 53.8 | 32.9 |
+| `contradiction_detection` | 98.2 | 73.5 | 400.2 | 139.5 |
+| `recurrence_detection` | 0.1 | 0.1 | 0.1 | 0.2 |
+| `split_detection` | 0.2 | 0.2 | 0.2 | 0.2 |
+| **Total** | 533.5 | 357.9 | 1,617.0 | 674.8 |
 
 ### A corpus that carries intervals, and what the soundness check really costs
 
@@ -472,8 +441,7 @@ On a networked backend, **count round-trips before timing anything**: wrap
 `SurrealDBStorage._query` in a counter and attribute each call to its caller,
 cheap enough at 400 nodes. Attribute to the reflect phase as well by
 subscribing to the pipeline event bus; the phase boundaries are exact because
-`reflect` is sequential. The enrichment material gather is billed to
-`split_detection`, whichever phase asks for it first.
+`reflect` is sequential. The first phase to use the topic material pays for gathering it.
 
 **Then check the query plan, not just the call count.** A call count says
 which site is hot; `EXPLAIN` says whether each call is O(1) or O(table).
@@ -484,9 +452,6 @@ which site is hot; `EXPLAIN` says whether each call is O(1) or O(table).
 
 ## Not yet measured
 
-- **The SQLite and Postgres backends.** `scripts/bench.py` opens the in-memory
-  store and SurrealDB only, so every figure here is one of those two, and
-  "both backends" in this file means them.
 - **A remote (non-loopback) SurrealDB.** Every network number here is
   localhost. A round-trip over a real link is not a round-trip over a socket,
   and `contradiction_detection`'s share is what would move.
@@ -506,34 +471,35 @@ which site is hot; `EXPLAIN` says whether each call is O(1) or O(table).
 ## Reproduction
 
 ```bash
-make bench BENCH_N=1000,3000                      # in-memory
-
-docker run -d --rm --name bench-surreal -p 127.0.0.1:8001:8000 \
-  surrealdb/surrealdb:latest start --user root --pass root memory
-EPIMEMER_BENCH_URL=ws://localhost:8001/rpc make bench BENCH_N=1000,2000
-docker rm -f bench-surreal
+make bench BENCH_N=2000,4000,8000 BENCH_ARGS="--sqlite --corpus templated --reflect-phases"
+make bench BENCH_N=3300 BENCH_ARGS="--large-topics 2 --real-embeddings --reflect-phases"
+uv run --no-sync python scripts/bench.py --reflect-bundle PATH --real-embeddings
 ```
 
-`bench.py` creates and drops databases and defaults to the `epimemer_bench`
-namespace rather than `epimemer`, so pointing a run at a server that holds
-real graphs does not put scratch ones beside them. `--namespace` overrides
-it. `--skip-reflect` drops the slowest step when only `search` and
-`list_sources` are of interest. `BENCH_N=10000` is about two minutes,
-dominated by `reflect`.
+The first command runs memory and SQLite. To include the two server backends,
+set `EPIMEMER_BENCH_URL` to the WebSocket URL of a disposable SurrealDB
+server, such as `ws://127.0.0.1:8123/rpc`, and `EPIMEMER_BENCH_POSTGRES_DSN`
+to a connection string for a disposable PostgreSQL database. The PostgreSQL
+user needs permission to create schemas. Each size gets its own SurrealDB
+database in `epimemer_bench` and its own PostgreSQL schema. The script drops
+them when the run ends unless you pass `--keep`.
 
-The corpus, phase and dating dials are in `scripts/bench.py`'s docstring and
-`--help`. *Where things stand* and the phase table were taken over
-`--corpus templated`; `diverse` is the default.
+The second command uses the default diverse corpus. Run it with the server
+variables unset to time memory alone. The third takes an exported graph
+in place of `PATH` and runs only on temporary SQLite storage. Real embeddings
+use the local sentence transformer model.
 
-To measure a change against its own baseline, stash the changed file rather
-than checking out an older commit: the test suite may reference symbols the
-benchmark does not, so `git stash push <file>` gives a clean baseline with
-everything else identical.
+The script writes one JSON record per operation to standard output. For
+`reflect`, `returned` counts the entries in each list and `truncated` names
+the lists the cap shortened. An incomplete pass fails the benchmark.
 
 ### The real-corpus figures
 
+These two examples assume copies of the named graphs in a disposable
+SurrealDB namespace called `bench_copies`.
+
 ```bash
-uv run python scripts/corpus_measure.py \
+uv run --no-sync python scripts/corpus_measure.py --url http://127.0.0.1:8123 --namespace bench_copies \
   --database notes,petritype-server --synthetic-control 400
 ```
 
@@ -550,7 +516,7 @@ optional sits at a rated `0.5`: they are stored absent instead. So the
 enforcement fallback stays unbuilt.
 
 ```bash
-uv run python scripts/corpus_measure.py \
+uv run --no-sync python scripts/corpus_measure.py --url http://127.0.0.1:8123 --namespace bench_copies \
   --database notes,petritype-server --skip-survival
 ```
 

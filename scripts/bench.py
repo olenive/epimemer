@@ -58,22 +58,28 @@ inference in with the graph work, and neither can be attributed without the
 other.
 
 Usage:
-    uv run python scripts/bench.py                      # mem://, N ∈ {100, 1000}
-    uv run python scripts/bench.py --n 100,1000,10000
-    uv run python scripts/bench.py --quick --n 10       # smoke test
-    EPIMEMER_BENCH_URL=ws://localhost:8000/rpc uv run python scripts/bench.py
+    uv run --no-sync python scripts/bench.py             # memory, 100 and 1,000 nodes
+    uv run --no-sync python scripts/bench.py --sqlite --n 2000,4000,8000
+    uv run --no-sync python scripts/bench.py --quick --n 10
+
+    # Add disposable servers with EPIMEMER_BENCH_URL (SurrealDB) and
+    # EPIMEMER_BENCH_POSTGRES_DSN (PostgreSQL).
+    uv run --no-sync python scripts/bench.py --url ws://127.0.0.1:8123/rpc
+
+    # Exercise split detection on two topics with over 1,200 items each.
+    uv run --no-sync python scripts/bench.py --n 3300 --large-topics 2 --reflect-phases
 
     # the annotation costs behind BENCHMARKS.md's corroboration table
-    uv run python scripts/bench.py --n 400,2000 --skip-reflect \
+    uv run --no-sync python scripts/bench.py --n 400,2000 --skip-reflect \
         --publishers 4 --similarity-degree 10
 
     # a corpus that survives the pair scorer like prose, with a known
     # population of near-duplicates planted in it
-    uv run python scripts/bench.py --n 2400 --corpus diverse --real-embeddings \
+    uv run --no-sync python scripts/bench.py --n 2400 --corpus diverse --real-embeddings \
         --duplicate-groups 60 --duplicate-size 10
 
     # where reflect's time goes, and the soundness check with something to compare
-    uv run python scripts/bench.py --n 2400 --reflect-phases --dated-share 1.0
+    uv run --no-sync python scripts/bench.py --n 2400 --reflect-phases --dated-share 1.0
 
 One JSON object per (operation, backend, n) is written to stdout; progress goes
 to stderr, so `bench.py > run.jsonl` yields a clean record.
@@ -83,14 +89,17 @@ import argparse
 import asyncio
 import inspect
 import json
+import math
 import os
 import random
 import statistics
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import numpy as np
 
@@ -110,6 +119,8 @@ from epimemer.core.types import (
 from epimemer.embeddings.mock import MockEmbeddingProvider
 from epimemer.mcp.config import ServerConfig
 from epimemer.mcp.tools import (
+    REFLECT_CHECKS,
+    REFLECT_PHASES,
     _hierarchy_annotations,
     _metacontext_labels_for,
     graph_stats,
@@ -125,6 +136,7 @@ from epimemer.pipelines.reflection.contradiction_detection import detect_contrad
 from epimemer.pipelines.reflection.pair_scoring import similar_pairs
 from epimemer.pipelines.reflection.review import review_labels_for
 from epimemer.pipelines.reflection.soundness import find_unsound_inferences
+from epimemer.pipelines.reflection.topic_enrichment import gather_associated_material_for
 from epimemer.pipelines.transfer import import_graph, read_bundle
 from epimemer.storage.memory import InMemoryStorage
 from epimemer.storage.sqlite_adapter import SQLiteStorage
@@ -250,6 +262,10 @@ def _nodes_per_segment(facts: int) -> int:
     return _TOPICS_PER_SEGMENT + facts + _INFERENCES_PER_SEGMENT
 
 
+def _document_count(nodes: int, segments: int, facts: int) -> int:
+    return max(1, round(nodes / (segments * _nodes_per_segment(facts))))
+
+
 def _sentence(rng: random.Random, words: int = 12) -> str:
     return " ".join(rng.choice(_WORDS) for _ in range(words)).capitalize() + "."
 
@@ -363,7 +379,7 @@ def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    index = min(len(ordered) - 1, int(round(pct / 100 * len(ordered) + 0.5)) - 1)
+    index = max(0, math.ceil(pct * len(ordered) / 100) - 1)
     return ordered[index]
 
 
@@ -463,6 +479,41 @@ async def _seed(
             metacontext_id=BASE_METACONTEXT_ID,
         )
     return time.perf_counter() - start
+
+
+async def _wire_large_topics(storage, count: int) -> list[int]:
+    """Tag existing material after ingest, leaving its source links intact.
+
+    Every segment starts with one topic. Keep the first N topics' own
+    material in place and share the rest among them. Sort by wording because
+    generated ids and the order in which storage returns rows vary across runs.
+    """
+    if not count:
+        return []
+    topics = await storage.query_nodes(node_type=NodeType.TOPIC)
+    material = await gather_associated_material_for(topics, storage)
+    # Publisher topics have no material of their own.
+    groups = sorted(
+        (topic for topic in topics if material[topic.id]),
+        key=lambda topic: (topic.content, sorted(node.content for node in material[topic.id])),
+    )
+    targets = groups[:count]
+    remaining = sorted(
+        (node for topic in groups[count:] for node in material[topic.id]),
+        key=lambda node: node.content,
+    )
+    await storage.write_batch_tx(
+        edges=[
+            NodeEdge(
+                src_id=node.id,
+                dst_id=targets[i % count].id,
+                type=EdgeType.TAGGED_WITH_TOPIC,
+            )
+            for i, node in enumerate(remaining)
+        ]
+    )
+    linked = await gather_associated_material_for(targets, storage)
+    return [len(linked[topic.id]) for topic in targets]
 
 
 async def _wire_similarity(storage, *, degree: int, rng) -> int:
@@ -670,6 +721,22 @@ async def _corpus_survival(storage, *, planted_pairs: int, dated_facts: int) -> 
     }
 
 
+async def _time_reflect(storage, provider, *, bus=None) -> dict:
+    """Keep the timing comparable and the graph contents out of the report."""
+    start = time.perf_counter()
+    result, _ = await reflect(storage, provider, event_bus=bus)
+    elapsed = (time.perf_counter() - start) * 1000
+    expected = [key for _, key in REFLECT_CHECKS] + ["temporal_contradictions"]
+    missing = [key for key in expected if key not in result]
+    if result["partial"] or missing:
+        raise RuntimeError(f"Incomplete reflect. Missing lists: {missing}")
+    return {
+        "ms": round(elapsed, 2),
+        "returned": {key: len(result[key]) for key in expected},
+        "truncated": result["truncated"],
+    }
+
+
 async def _reflect_phases(storage, provider) -> dict:
     """Where `reflect`'s time goes, phase by phase.
 
@@ -691,9 +758,13 @@ async def _reflect_phases(storage, provider) -> dict:
         durations[event.transition_name] = round(event.duration_ms, 2)
 
     bus.subscribe(TransitionCompleted, handler=record)
-    total = await _timed(lambda: reflect(storage, provider, event_bus=bus))
+    timing = await _time_reflect(storage, provider, bus=bus)
+    if tuple(durations) != REFLECT_PHASES:
+        raise RuntimeError(f"Unexpected reflect phase sequence: {tuple(durations)}")
+    total = timing.pop("ms")
     return {
-        "watched_ms": round(total, 2),
+        **timing,
+        "watched_ms": total,
         # Shares rather than only milliseconds: the milliseconds are this
         # machine's, and the share is the part that survives being read on
         # another one.
@@ -721,21 +792,60 @@ async def _timed(coro_factory) -> float:
     return (time.perf_counter() - start) * 1000
 
 
-async def _open_storage(backend: str, url: str | None, namespace: str, database: str):
-    """Open one backend.
+async def _postgres_storage(stack: AsyncExitStack, database: str, keep: bool):
+    """Reserve a fresh schema before the adapter creates tables in it.
 
-    `namespace` defaults away from `epimemer` on purpose. This script creates
-    and drops databases, and pointing it at a server holding real graphs should
-    not put throwaway ones in the same namespace as them — the prefix guard in
-    `_drop` protects against deleting the wrong database, not against writing in
-    the wrong place.
+    The adapter cannot delete its active graph. Opening a second graph to
+    clean up would leave a schema behind. Register the drop only after our
+    CREATE succeeds, so even a name collision leaves the existing schema alone.
     """
-    if backend == "memory":
-        storage = InMemoryStorage()
-    else:
-        storage = SurrealDBStorage(url=url, namespace=namespace, database=database)
-    await storage.connect()
-    return storage
+    try:
+        from psycopg import AsyncConnection, Error, sql
+
+        from epimemer.storage.postgres_adapter import PostgresStorage
+    except ImportError:
+        raise SystemExit("Install the postgres extra to benchmark Postgres.") from None
+
+    dsn = os.environ["EPIMEMER_BENCH_POSTGRES_DSN"]
+    try:
+        connection = await stack.enter_async_context(
+            await AsyncConnection.connect(dsn, autocommit=True)
+        )
+    except Error:
+        # A driver error on a malformed DSN can include the supplied credentials.
+        raise SystemExit("Cannot connect to Postgres. Check EPIMEMER_BENCH_POSTGRES_DSN.") from None
+    schema = sql.Identifier(database)
+    await connection.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+    if not keep:
+        stack.push_async_callback(
+            connection.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(schema)
+        )
+    return PostgresStorage(dsn, database=database)
+
+
+@asynccontextmanager
+async def _open_storage(backend: str, url: str | None, namespace: str, *, keep: bool):
+    """Give each size its own graph and clean it up even if a measurement fails."""
+    database = f"bench_{uuid4().hex}"
+    async with AsyncExitStack() as stack:
+        if backend == "memory":
+            storage = InMemoryStorage()
+        elif backend == "sqlite":
+            storage = SQLiteStorage(stack.enter_context(TemporaryDirectory()))
+        elif backend == "postgres":
+            storage = await _postgres_storage(stack, database, keep)
+        elif backend == "surrealdb":
+            storage = SurrealDBStorage(url=url, namespace=namespace, database=database)
+        else:
+            raise ValueError(f"Unknown backend {backend}")
+
+        await storage.connect()
+        stack.push_async_callback(storage.close)
+        if backend == "surrealdb" and not keep:
+            stack.push_async_callback(storage.delete_database, database)
+        if keep and backend in {"surrealdb", "postgres"}:
+            _progress(f"[{backend}] keeping {database}")
+        yield storage
 
 
 def _provider(real_embeddings: bool):
@@ -781,6 +891,7 @@ async def _run_one(
     *,
     backend: str,
     url: str | None,
+    keep: bool,
     nodes: int,
     segments: int,
     searches: int,
@@ -797,20 +908,18 @@ async def _run_one(
     duplicate_size: int,
     seed: int,
     common: dict,
-) -> str | None:
-    """Benchmark one (backend, size) point. Returns a created database name, if any."""
+) -> None:
+    """Benchmark one (backend, size) point."""
     rng = random.Random(seed)
     fact_rng = random.Random(f"facts:{seed}")
-    docs = max(1, round(nodes / (segments * _nodes_per_segment(facts_per_segment))))
-    database = f"bench_{nodes}_{int(time.time())}"
+    docs = _document_count(nodes, segments, facts_per_segment)
 
     provider = _provider(real_embeddings)
 
     config = ServerConfig(embedding_provider="mock", segmentation_strategy="paragraph")
-    storage = await _open_storage(backend, url, namespace, database)
     tags = {**common, "backend": backend, "nodes_target": nodes, "documents": docs}
 
-    try:
+    async with _open_storage(backend, url, namespace, keep=keep) as storage:
         _progress(f"[{backend}] seeding ~{nodes} nodes ({docs} docs × {segments} segments)...")
         elapsed = await _seed(
             storage,
@@ -826,8 +935,6 @@ async def _run_one(
             rng=rng,
             fact_rng=fact_rng,
         )
-        similarity_edges = await _wire_similarity(storage, degree=similarity_degree, rng=rng)
-        dated_facts = await _wire_validity(storage, share=dated_share, rng=rng)
         stats, _ = await graph_stats(
             storage, default_reflect_threshold=10, default_backup_threshold=50
         )
@@ -842,11 +949,16 @@ async def _run_one(
             }
         )
 
+        large_topic_sizes = await _wire_large_topics(storage, common["large_topics"])
+        similarity_edges = await _wire_similarity(storage, degree=similarity_degree, rng=rng)
+        dated_facts = await _wire_validity(storage, share=dated_share, rng=rng)
         _progress(f"[{backend}] corpus survival...")
         _emit(
             {
                 **tags,
                 "operation": "corpus",
+                "edges": sum((await storage.count_edges_by_type()).values()),
+                "large_topic_sizes": large_topic_sizes,
                 **await _corpus_survival(
                     storage,
                     planted_pairs=_planted_pairs(
@@ -903,12 +1015,12 @@ async def _run_one(
         )
 
         if not skip_reflect:
-            _progress(f"[{backend}] reflect (slowest step; minutes at 10k)...")
+            _progress(f"[{backend}] reflect...")
             _emit(
                 {
                     **tags,
                     "operation": "reflect",
-                    "ms": round(await _timed(lambda: reflect(storage, provider)), 2),
+                    **await _time_reflect(storage, provider),
                 }
             )
             if reflect_phases:
@@ -920,32 +1032,17 @@ async def _run_one(
                         **await _reflect_phases(storage, provider),
                     }
                 )
-    finally:
-        await storage.close()
-
-    return database if backend == "surrealdb" else None
-
-
-async def _drop(url: str, namespace: str, databases: list[str]) -> None:
-    """Remove the databases this run created. Prefix-guarded: it will not touch
-    anything it did not name itself."""
-    storage = SurrealDBStorage(url=url, namespace=namespace, database="bench_cleanup")
-    await storage.connect()
-    try:
-        for name in databases:
-            if not name.startswith("bench_"):
-                continue
-            await storage.delete_database(name)
-            _progress(f"dropped {name}")
-    finally:
-        await storage.close()
 
 
 async def _main(args) -> None:
     sizes = [int(n) for n in args.n.split(",")]
     backends = ["memory"]
+    if args.sqlite:
+        backends.append("sqlite")
     if args.url:
         backends.append("surrealdb")
+    if os.environ.get("EPIMEMER_BENCH_POSTGRES_DSN"):
+        backends.append("postgres")
 
     common = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -958,8 +1055,8 @@ async def _main(args) -> None:
         "corpus": args.corpus,
         "duplicate_groups": args.duplicate_groups,
         "duplicate_size": args.duplicate_size,
+        "large_topics": args.large_topics,
     }
-    created: list[str] = []
 
     # The corpus only reaches the scores through the provider, and the mock
     # provider hashes whole strings: a planted restatement is a different string
@@ -978,9 +1075,10 @@ async def _main(args) -> None:
 
     for nodes in sizes:
         for backend in backends:
-            name = await _run_one(
+            await _run_one(
                 backend=backend,
                 url=args.url,
+                keep=args.keep,
                 nodes=nodes,
                 segments=args.segments,
                 searches=args.searches,
@@ -998,17 +1096,13 @@ async def _main(args) -> None:
                 seed=args.seed,
                 common=common,
             )
-            if name:
-                created.append(name)
-
-    if created and not args.keep:
-        await _drop(args.url, args.namespace, created)
-    elif created:
-        _progress(f"kept: {', '.join(created)}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n")[0],
+        epilog="Set EPIMEMER_BENCH_POSTGRES_DSN to add Postgres using a scratch database.",
+    )
     parser.add_argument("--n", default="100,1000", help="node counts, comma-separated")
     parser.add_argument("--segments", type=int, default=5, help="segments per document")
     parser.add_argument("--searches", type=int, default=20, help="search calls to time")
@@ -1016,7 +1110,10 @@ def main() -> None:
     parser.add_argument(
         "--url",
         default=None,
-        help="SurrealDB ws:// URL; also read from EPIMEMER_BENCH_URL. Adds a second backend.",
+        help="add SurrealDB using this ws:// URL or EPIMEMER_BENCH_URL",
+    )
+    parser.add_argument(
+        "--sqlite", action="store_true", help="add SQLite in a temporary directory per size"
     )
     parser.add_argument("--quick", action="store_true", help="smoke run: skip reflect")
     parser.add_argument("--skip-reflect", action="store_true", help="skip the reflect timing")
@@ -1053,6 +1150,16 @@ def main() -> None:
             "0, the default, attributes nothing — the corpus every figure "
             "recorded before 2026-08-20 was taken over. Corroboration counts "
             "publishers, so a run measuring it wants some."
+        ),
+    )
+    parser.add_argument(
+        "--large-topics",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "After ingest, spread facts and inferences across N existing topics "
+            "to exercise split detection. Use 0 to keep the original links alone."
         ),
     )
     parser.add_argument(
@@ -1122,9 +1229,24 @@ def main() -> None:
         help="facts per planted cluster; 5 is a claim with five sources",
     )
     parser.add_argument(
-        "--keep", action="store_true", help="keep the SurrealDB databases this run creates"
+        "--keep", action="store_true", help="keep the SurrealDB databases and Postgres schemas"
     )
     args = parser.parse_args()
+
+    if args.large_topics < 0:
+        parser.error("--large-topics cannot be negative")
+    if args.large_topics:
+        if args.reflect_bundle is not None:
+            parser.error("--large-topics cannot be used with --reflect-bundle")
+        for nodes in args.n.split(","):
+            docs = _document_count(int(nodes), args.segments, args.facts_per_segment)
+            segments = docs * args.segments
+            items = segments * (args.facts_per_segment + _INFERENCES_PER_SEGMENT)
+            if args.large_topics > min(segments, items // 4):
+                parser.error(
+                    f"--large-topics needs one segment and at least four items per topic "
+                    f"for split detection. Increase --n beyond {nodes} or use fewer topics."
+                )
 
     if args.reflect_bundle is not None:
         if args.url or args.quick or args.skip_reflect:

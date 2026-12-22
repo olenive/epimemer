@@ -1,13 +1,4 @@
-"""The benchmark harness runs.
-
-`scripts/bench.py` is a measuring instrument, not library code, so it has no
-unit tests — but it calls the public tool functions by name and keyword, and
-those move. Without this it would rot silently and only be discovered the next
-time someone needed a number, which is exactly when they cannot wait for it.
-
-Runs the script as a subprocess, the way it is actually used, at the smallest
-size that still exercises every stage.
-"""
+"""Check benchmark calculations and run the CLI on small, isolated graphs."""
 
 import importlib.util
 import json
@@ -19,6 +10,12 @@ from pathlib import Path
 import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "bench.py"
+
+
+@pytest.fixture(autouse=True)
+def _local_benchmarks(monkeypatch):
+    monkeypatch.delenv("EPIMEMER_BENCH_URL", raising=False)
+    monkeypatch.delenv("EPIMEMER_BENCH_POSTGRES_DSN", raising=False)
 
 
 def _run(*args: str) -> subprocess.CompletedProcess:
@@ -43,6 +40,12 @@ def bench():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("size,expected", [(1, 1), (10, 10), (20, 19), (21, 20), (100, 95)])
+def test_p95_uses_nearest_rank(bench, size, expected):
+    samples = list(range(size, 0, -1))
+    assert bench._percentile(samples, 95) == expected
 
 
 def test_quick_run_emits_one_json_record_per_operation():
@@ -163,6 +166,15 @@ def test_reflect_is_timed_unless_skipped():
     assert '"operation": "reflect"' in full.stdout
 
 
+async def test_partial_reflect_cannot_be_reported_as_a_full_timing(bench, monkeypatch):
+    async def partial(*args, **kwargs):
+        return {"partial": True, "not_reached": ["split_candidates"]}, None
+
+    monkeypatch.setattr(bench, "reflect", partial)
+    with pytest.raises(RuntimeError, match="split_candidates"):
+        await bench._reflect_phases(None, None)
+
+
 async def test_reflect_bundle_times_only_the_exported_graph(tmp_path, monkeypatch):
     from epimemer.core.types import Topic
     from epimemer.mcp.tools import REFLECT_PHASES
@@ -191,6 +203,8 @@ async def test_reflect_bundle_times_only_the_exported_graph(tmp_path, monkeypatc
     assert record["nodes_actual"] == 1
     assert record["edges"] == 0
     assert record["watched_ms"] > 0
+    assert record["returned"]["split_candidates"] == 0
+    assert record["truncated"] == []
     assert set(record["phases"]) == set(REFLECT_PHASES)
     assert "Private subject" not in run.stdout + run.stderr
     assert path.read_bytes() == original
