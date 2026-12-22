@@ -4,6 +4,28 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.7] · 2026-12-22
+
+### Changed
+
+- The default graph read limit is 500,000 characters per rolling hour.
+  The agent must check with you at 50,000 characters or half the limit,
+  whichever comes first.
+- Seven frequently used MCP definitions are 40% smaller together. All 60
+  tools remain available. `apply_reflection` and `store_decomposition` now
+  explain the required fields in their descriptions.
+
+### Fixed
+
+- A selective `reflect` retry keeps track of checks that still need to run.
+- Search respects requests for several node types. Topic splitting handles
+  very large and very small vectors.
+- The storage backends agree on counter limits and the order of relation
+  verdicts. SurrealDB retries conflicting counter writes.
+- The visualiser handles cancellations, reconnects and IPv6 addresses more
+  reliably. It checks browser origins on local connections.
+- Invalid settings give clearer errors without displaying their values.
+
 ## [0.5.6] — 2026-12-22
 
 ### Added
