@@ -836,7 +836,8 @@ class TestAGraphANewerEpimemerWrote:
 class TestCompletingAReflectIsOneTransaction:
     """The counter's reset and the round's advance commit together or not at all."""
 
-    async def test_a_failure_writing_the_round_keeps_the_counter(self, store, monkeypatch):
+    @pytest.mark.parametrize("failed_key", ["reflect_round", "last_reflect_attempt"])
+    async def test_a_failed_completion_rolls_back(self, store, monkeypatch, failed_key):
         from epimemer.storage import sqlite_adapter
 
         await store.bump_reflect_counter()
@@ -844,7 +845,7 @@ class TestCompletingAReflectIsOneTransaction:
         original = sqlite_adapter._set_state
 
         def failing(connection, key, value):
-            if key == sqlite_adapter._REFLECT_ROUND:
+            if key == failed_key:
                 raise sqlite3.OperationalError("disk I/O error")
             original(connection, key, value)
 
@@ -855,6 +856,7 @@ class TestCompletingAReflectIsOneTransaction:
 
         assert await store.get_reflect_counter() == 2
         assert await store.get_reflect_round() == 0
+        assert await store.get_last_reflect_attempt() is None
         assert (await store.complete_reflect_round()).reflect_round == 1
 
     async def test_a_second_connection_finds_nothing_left_to_clear(self, store, directory):

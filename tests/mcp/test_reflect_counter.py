@@ -343,3 +343,313 @@ async def test_selected_timeout_counts_only_the_planned_checks(config, monkeypat
             {"expected_graph": ROUNDS_GRAPH, "only": ["pending_review", "archival_candidates"]},
         )
         assert "1 of 2 phases finished" in json.loads(call.content[0].text)["error"]
+
+
+async def test_partial_warning_survives_reconnect_until_a_completed_retry(config, monkeypatch):
+    import asyncio
+
+    storage = InMemoryStorage()
+    config = config.model_copy(update={"tool_timeout_seconds": 0.3})
+    args = {"expected_graph": "default"}
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    async with _session(storage, config) as server:
+        with monkeypatch.context() as patch:
+            patch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+            result = _result(
+                await server.call_tool(
+                    "reflect", {**args, "only": ["pending_review", "archival_candidates"]}
+                )
+            )
+        assert result["not_reached"] == ["archival_candidates"]
+
+    async with _session(storage, config) as server:
+        stored = await _ingest(server, "Cats are mammals.")
+        applied = _result(await server.call_tool("apply_reflection", args))
+        stats = _result(await server.call_tool("graph_stats", args))
+        for response in (stored, applied, stats):
+            assert response["notify_user"] is True
+            (entry,) = response["warnings"]
+            assert entry["kind"] == "reflect_partial"
+            assert entry["detail"]["not_reached"] == result["not_reached"]
+            assert response["warning"] == entry["message"]
+            assert 'reflect(only=["archival_candidates"])' in response["warning"]
+
+        retry = _result(await server.call_tool("reflect", {**args, "only": result["not_reached"]}))
+        assert retry["partial"] is False
+        assert (await storage.get_last_reflect_attempt()).outcome == "completed"
+        stats = _result(await server.call_tool("graph_stats", args))
+        assert not stats.get("warnings")
+        assert stats["stores_since_reflect"] == 1
+
+
+async def test_timeout_warns_on_this_graph_only(config, monkeypatch):
+    import asyncio
+
+    storage = InMemoryStorage()
+    config = config.model_copy(update={"tool_timeout_seconds": 0.2})
+    args = {"expected_graph": "default"}
+
+    async def stalled(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    async with _session(storage, config) as server:
+        with monkeypatch.context() as patch:
+            patch.setattr("epimemer.mcp.server.REFLECT_BUDGET_SHARE", 2)
+            patch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+            call = await server.call_tool(
+                "reflect", {**args, "only": ["pending_review", "archival_candidates"]}
+            )
+            assert "timed out" in json.loads(call.content[0].text)["error"]
+        attempt = await storage.get_last_reflect_attempt()
+        assert attempt.outcome == "timed_out"
+        assert attempt.not_reached == ("archival_candidates",)
+        await server.call_tool("use_graph", {"name": "other", "confirm": True})
+        assert not _result(await server.call_tool("graph_stats", {"expected_graph": "other"})).get(
+            "warnings"
+        )
+        await server.call_tool("use_graph", {"name": "default", "confirm": True})
+        for response in (
+            await _ingest(server, "Cats are mammals."),
+            _result(await server.call_tool("apply_reflection", args)),
+            _result(await server.call_tool("graph_stats", args)),
+        ):
+            assert response["notify_user"] is True
+            (entry,) = response["warnings"]
+            assert entry["kind"] == "reflect_timed_out"
+            assert attempt.at.date().isoformat() in entry["message"]
+            assert "Tell the user" in entry["message"]
+            assert "reading" in entry["message"]
+        await server.call_tool("reflect", args)
+        assert not _result(await server.call_tool("graph_stats", args)).get("warnings")
+
+
+async def test_unavailable_reflect_history_does_not_hide_a_successful_write(config, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    storage = InMemoryStorage()
+    lookup = AsyncMock(side_effect=RuntimeError("history unavailable"))
+    monkeypatch.setattr(storage, "get_last_reflect_attempt", lookup)
+    async with _session(storage, config) as server:
+        stored = await _ingest(server, "Cats are mammals.")
+        assert stored["stores_since_reflect"] == 1
+        applied = _result(await server.call_tool("apply_reflection", {"expected_graph": "default"}))
+        assert "error" not in applied
+    assert lookup.await_count == 2
+
+
+async def test_cancelled_warning_lookup_precedes_store(config, monkeypatch):
+    import asyncio
+
+    storage = InMemoryStorage()
+    started = asyncio.Event()
+
+    async def stalled():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(storage, "get_last_reflect_attempt", stalled)
+    async with _session(storage, config) as server:
+        task = asyncio.create_task(_ingest(server, "Cats are mammals."))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert await storage.get_reflect_counter() == 0
+    assert not sum((await storage.count_nodes_by_type()).values())
+
+
+async def test_warning_keeps_the_first_message_and_flags_the_user():
+    from datetime import UTC, datetime
+
+    from epimemer.mcp import tools
+    from epimemer.storage.protocol import ReflectAttempt
+
+    storage = InMemoryStorage()
+    await storage.set_last_reflect_attempt(
+        ReflectAttempt(outcome="timed_out", at=datetime.now(UTC))
+    )
+    first = {"kind": "description_not_written", "message": "First"}
+    response = {"warnings": [first], "warning": "First", "notify_user": False}
+    result = tools.with_reflect_warning(await storage.get_last_reflect_attempt(), response)
+    assert result["warning"] == "First"
+    assert result["notify_user"] is True
+    assert result["warnings"][0] == first
+    assert len(result["warnings"]) == 2
+
+
+async def test_recording_failure_keeps_the_original_timeout(config, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from epimemer.mcp import tools
+
+    storage = InMemoryStorage(database=ROUNDS_GRAPH)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.05})
+    write = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+    monkeypatch.setattr(storage, "set_last_reflect_attempt", write)
+
+    async def slow(**kwargs):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(tools, "reflect", slow)
+    async with _session(storage, config) as server:
+        error = json.loads(await _reflect(server))["error"]
+    write.assert_awaited_once()
+    assert "timed out" in error and "find_nodes" in error
+
+
+async def test_timeout_rechecks_the_graph_after_releasing_its_turn(config, monkeypatch):
+    import asyncio
+
+    from epimemer.mcp import server as boundary
+
+    storage = InMemoryStorage(database=ROUNDS_GRAPH)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.05})
+    original = boundary._graph_turn
+    turns = []
+
+    @asynccontextmanager
+    async def switch_between_turns(*args):
+        if turns:
+            await storage.switch_database("other")
+        async with original(*args):
+            turns.append(storage.current_database)
+            yield
+
+    async def slow(**kwargs):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(boundary, "_graph_turn", switch_between_turns)
+    monkeypatch.setattr(boundary.tools, "reflect", slow)
+    async with _session(storage, config) as server:
+        assert "timed out" in await _reflect(server)
+    assert turns == [ROUNDS_GRAPH, "other"]
+    assert await storage.get_last_reflect_attempt() is None
+
+
+async def test_backend_timeout_is_not_a_tool_deadline(config, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from epimemer.mcp import tools
+
+    storage = InMemoryStorage(database=ROUNDS_GRAPH)
+    monkeypatch.setattr(
+        tools, "gather_pending_review", AsyncMock(side_effect=TimeoutError("db timeout"))
+    )
+    async with _session(storage, config) as server:
+        error = json.loads(await _reflect(server))["error"]
+    assert error == "db timeout"
+    assert await storage.get_last_reflect_attempt() is None
+
+
+async def test_slow_counter_subscriber_cannot_undo_a_completed_reflect(config):
+    import asyncio
+
+    from epimemer.visualization.event_bus import create_event_bus
+    from epimemer.visualization.events import ReflectCounterUpdated
+    from epimemer.visualization.instrumented_storage import instrument_storage
+
+    storage = InMemoryStorage()
+    await storage.bump_reflect_counter()
+    bus = create_event_bus()
+    entered, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delayed(event):
+        entered.set()
+        await release.wait()
+        done.set()
+
+    bus.subscribe(ReflectCounterUpdated, handler=delayed)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.2})
+    try:
+        async with _session(instrument_storage(storage, bus), config) as server:
+            result = _result(await server.call_tool("reflect", {"expected_graph": "default"}))
+            assert result["stores_since_last_reflect"] == 1
+            assert (await storage.get_last_reflect_attempt()).outcome == "completed"
+            assert await storage.get_reflect_round() == 1
+            assert await storage.get_reflect_counter() == 0
+            await asyncio.wait_for(entered.wait(), 1)
+    finally:
+        release.set()
+    await asyncio.wait_for(done.wait(), 1)
+
+
+@pytest.mark.parametrize(
+    ("slow", "missing", "independent"),
+    [
+        ("nominate_archival_candidates", ["archival_candidates", "similar_pairs"], "similar_pairs"),
+        (
+            "detect_contradictions",
+            ["contradictions", "recurrences", "split_candidates"],
+            "split_candidates",
+        ),
+        ("detect_contradictions", ["recurrences"], None),
+    ],
+)
+async def test_stalled_retry_skips_the_blocked_check_and_dependents(
+    config, monkeypatch, slow, missing, independent
+):
+    import asyncio
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(f"epimemer.mcp.tools.{slow}", stalled)
+    config = config.model_copy(update={"tool_timeout_seconds": 0.2})
+    args = {"expected_graph": "default"}
+    async with _session(InMemoryStorage(), config) as server:
+        result = _result(await server.call_tool("reflect", {**args, "only": missing}))
+        assert result["not_reached"] == missing
+        advice = result["retry"]
+        assert missing[0] in advice and "tell the user" in advice.lower()
+        assert f"only={json.dumps(missing)}" not in advice
+        warning = _result(await server.call_tool("graph_stats", args))["warning"]
+        assert "same lists" in warning and "tell the user" in warning.lower()
+        if independent:
+            for message in (advice, warning):
+                assert f'only=["{independent}"]' in message
+            retry = _result(await server.call_tool("reflect", {**args, "only": [independent]}))
+            assert not retry["partial"]
+        else:
+            assert "only=" not in advice
+
+
+@pytest.mark.parametrize("failure", ["counter", "conflict", "timeout"])
+async def test_failed_attempt_bookkeeping_keeps_finished_checks(config, monkeypatch, failure):
+    import asyncio
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def fail(*args):
+        raise RuntimeError("Write conflict")
+
+    storage = InMemoryStorage()
+    await storage.bump_reflect_counter()
+    config = config.model_copy(update={"tool_timeout_seconds": 0.3})
+    monkeypatch.setattr("epimemer.mcp.tools.nominate_archival_candidates", stalled)
+    if failure == "counter":
+        monkeypatch.setattr(storage, "get_reflect_counter", fail)
+    else:
+        monkeypatch.setattr(
+            storage, "set_last_reflect_attempt", stalled if failure == "timeout" else fail
+        )
+    args = {"expected_graph": "default"}
+    async with _session(storage, config) as server:
+        for only in (None, ["pending_review"]):
+            result = _result(await server.call_tool("reflect", {**args, "only": only}))
+            assert result["pending_review"] == []
+            assert result["partial"] is (only is None)
+            assert result["notify_user"] is True
+            assert result["warnings"][0]["kind"] == "reflect_history_unavailable"
+            if only is None:
+                assert result["not_reached"][0] == "archival_candidates"
+            if failure != "counter":
+                assert result["stores_since_last_reflect"] == 1
+                assert await storage.get_reflect_counter() == 1
+        assert await storage.get_reflect_round() == 0

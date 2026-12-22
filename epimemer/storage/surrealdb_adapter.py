@@ -61,11 +61,13 @@ from epimemer.storage.protocol import (
     EdgeDirection,
     MergeOverrides,
     PassagesCited,
+    ReflectAttempt,
     ReflectCompletion,
     SchemaTooNew,
     StorageBackend,
     TimelineConflict,
     WarningOverrides,
+    completed_reflect_attempt,
     drop_none_values,
     require_own_passages,
     validate_graph_name,
@@ -949,6 +951,10 @@ _REFLECT_BUMP = (
 )
 _REFLECT_SET = f"UPSERT {_REFLECT_RECORD} SET {_REFLECT_FIELD} = $count RETURN AFTER;"
 
+_ATTEMPT_FIELD = "last_reflect_attempt"
+_ATTEMPT_GET = f"SELECT {_ATTEMPT_FIELD} FROM {_REFLECT_RECORD};"
+_ATTEMPT_SET = f"UPSERT {_REFLECT_RECORD} SET {_ATTEMPT_FIELD} = $attempt;"
+
 # The per-graph threshold override shares the record with the counter — same
 # scope, same lifetime — but never the same field. Clearing writes NONE, which
 # removes the key rather than storing a zero that would read back as a
@@ -1000,7 +1006,7 @@ _ROUND_COMPLETE = (
     f"UPSERT {_REFLECT_RECORD} SET "
     f"{_ROUND_FIELD} = ({_ROUND_FIELD} ?? 0) "
     f"+ (IF ({_REFLECT_FIELD} ?? 0) > 0 THEN 1 ELSE 0 END), "
-    f"{_REFLECT_FIELD} = 0 "
+    f"{_REFLECT_FIELD} = 0, {_ATTEMPT_FIELD} = $attempt "
     f"RETURN $before.{_REFLECT_FIELD} AS cleared, $after.{_ROUND_FIELD} AS reflect_round;"
 )
 
@@ -3395,7 +3401,10 @@ class SurrealDBStorage:
         # round, which is what waiting would have produced.
         for attempt in range(_ROUND_ATTEMPTS):
             try:
-                rows = await self._query(_ROUND_COMPLETE)
+                rows = await self._query(
+                    _ROUND_COMPLETE,
+                    {"attempt": completed_reflect_attempt().model_dump(mode="json")},
+                )
                 break
             except Exception as failed:
                 if _RETRYABLE not in str(failed) or attempt == _ROUND_ATTEMPTS - 1:
@@ -3406,6 +3415,14 @@ class SurrealDBStorage:
             stores_cleared=int(row.get("cleared") or 0),
             reflect_round=int(row.get("reflect_round") or 0),
         )
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        rows = await self._query(_ATTEMPT_GET)
+        stored = rows[0].get(_ATTEMPT_FIELD) if rows and rows[0] is not None else None
+        return None if stored is None else ReflectAttempt.model_validate(stored)
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        await self._query(_ATTEMPT_SET, {"attempt": attempt.model_dump(mode="json")})
 
     # --- Backup bookkeeping ---
 

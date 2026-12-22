@@ -62,6 +62,22 @@ class TestEmission:
         assert received[0].count == 0
         assert received[0].suggested is False
 
+    async def test_cancelled_threshold_lookup_leaves_the_round_open(self, bus, monkeypatch):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        inner = InMemoryStorage()
+        storage = instrument_storage(inner, bus, default_threshold=2)
+        await storage.bump_reflect_counter()
+        monkeypatch.setattr(
+            inner, "get_reflect_threshold_override", AsyncMock(side_effect=asyncio.CancelledError)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await storage.complete_reflect_round()
+        assert await inner.get_reflect_counter() == 1
+        assert await inner.get_reflect_round() == 0
+        assert await inner.get_last_reflect_attempt() is None
+
     async def test_setting_an_override_emits_the_new_threshold(self, bus):
         """Otherwise the badge keeps the old denominator until the next store."""
         storage = instrument_storage(InMemoryStorage(), bus, default_threshold=10)

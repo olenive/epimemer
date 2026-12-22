@@ -43,6 +43,7 @@ from epimemer.storage.protocol import (
     DeferralOverrides,
     EdgeDirection,
     MergeOverrides,
+    ReflectAttempt,
     ReflectCompletion,
     WarningOverrides,
     resolve_reflect_threshold,
@@ -877,6 +878,20 @@ class InstrumentedStorage:
 
     # --- Reflection bookkeeping (pass-through) ---
 
+    async def _reflect_threshold(self) -> int:
+        return resolve_reflect_threshold(
+            await self._inner.get_reflect_threshold_override(),
+            self._default_threshold,
+        )
+
+    def _reflect_state(self, count: int, threshold: int) -> ReflectCounterUpdated:
+        return ReflectCounterUpdated(
+            graph=self._inner.current_database,
+            count=count,
+            threshold=threshold,
+            suggested=count >= threshold,
+        )
+
     async def _publish_reflect_state(self, count: int) -> None:
         """Announce reflection pressure for the active graph.
 
@@ -884,18 +899,7 @@ class InstrumentedStorage:
         mutations and a threshold change — because a viewer updated on stores
         alone would show the right count against a stale denominator.
         """
-        threshold = resolve_reflect_threshold(
-            await self._inner.get_reflect_threshold_override(),
-            self._default_threshold,
-        )
-        await self._bus.publish(
-            ReflectCounterUpdated(
-                graph=self._inner.current_database,
-                count=count,
-                threshold=threshold,
-                suggested=count >= threshold,
-            )
-        )
+        await self._bus.publish(self._reflect_state(count, await self._reflect_threshold()))
 
     async def get_reflect_counter(self) -> int:
         return await self._inner.get_reflect_counter()
@@ -925,10 +929,18 @@ class InstrumentedStorage:
         await self._inner.set_reflect_round(round)
 
     async def complete_reflect_round(self) -> ReflectCompletion:
-        # The counter goes to zero here, so the strip hears it as it does a reset.
+        # A cancelled threshold read must leave the round and its counter intact.
+        event = self._reflect_state(0, await self._reflect_threshold())
         completion = await self._inner.complete_reflect_round()
-        await self._publish_reflect_state(0)
+        # A slow subscriber must not turn a committed round into a timeout.
+        self._bus.publish_nowait(event)
         return completion
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        return await self._inner.get_last_reflect_attempt()
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        await self._inner.set_last_reflect_attempt(attempt)
 
     # --- Backup bookkeeping (delegate) ---
     #

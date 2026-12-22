@@ -6,10 +6,10 @@ in-memory store, SurrealDB, SQLite and Postgres.
 
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import Any, Literal, Protocol, TypeVar
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, Protocol, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PlainSerializer, field_validator
 
 from epimemer.core.advisories import (
     AdvisoryAction,
@@ -40,6 +40,7 @@ from epimemer.core.types import (
     resolve_agent,
 )
 from epimemer.storage.active_graph import GraphGuard
+from epimemer.storage.timestamps import iso_micros
 
 _M = TypeVar("_M", bound=BaseModel)
 
@@ -183,6 +184,24 @@ DEFAULT_DEFERRAL_CAP = 32
 # stored before the ceiling existed would fail every reflect, export and
 # import of its graph, and could not even be read to be cleared.
 MAX_DEFERRAL_CAP = 1024
+
+
+class ReflectAttempt(BaseModel, frozen=True):
+    """The latest reflect outcome on this server, kept out of graph bundles."""
+
+    outcome: Literal["completed", "partial", "timed_out"]
+    at: Annotated[datetime, PlainSerializer(iso_micros, when_used="json")]
+    not_reached: tuple[str, ...] = ()
+
+    @field_validator("at")
+    @classmethod
+    def _as_utc(cls, at: datetime) -> datetime:
+        # Match the persisted timestamp even in memory, where no JSON round trip occurs.
+        return at.replace(tzinfo=UTC) if at.tzinfo is None else at.astimezone(UTC)
+
+
+def completed_reflect_attempt() -> ReflectAttempt:
+    return ReflectAttempt(outcome="completed", at=datetime.now(UTC))
 
 
 class ReflectCompletion(BaseModel):
@@ -1548,14 +1567,20 @@ class StorageBackend(Protocol):
     async def complete_reflect_round(self) -> ReflectCompletion:
         """Close a completed reflect on the active graph, as one atomic step.
 
-        Reads the reflect counter, zeroes it, and adds one to the round when the
-        counter was above zero; returns what it cleared and the round it left.
-        Atomic on every backend, because the two numbers have to move together:
-        as a read and a write after the reset, two reflects interleaving on one
-        connection could both read the same round and lose one, and an error
-        between the reset and the write would lose the round for good, since
-        the counter that justified it was already zero.
+        Record a completed attempt and zero the reflect counter, adding one to
+        the round when the counter was above zero. Return what was cleared and
+        the resulting round. The reset, advance and completion record commit
+        together so a failed write preserves the previous attempt and the
+        count that justifies advancing the round.
         """
+        ...
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        """Return the active graph's last reflect attempt, if one was recorded."""
+        ...
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        """Replace the active graph's last attempt. The counter and round stay unchanged."""
         ...
 
     # --- Backup bookkeeping ---

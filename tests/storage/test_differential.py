@@ -78,8 +78,14 @@ from epimemer.core.types import (
     migration_disposition,
 )
 from epimemer.pipelines.transfer import MANIFEST_FILENAME, bundle_bytes, export_graph
+from epimemer.storage import protocol
 from epimemer.storage.memory import InMemoryStorage
-from epimemer.storage.protocol import DeferralOverrides, MergeOverrides, WarningOverrides
+from epimemer.storage.protocol import (
+    DeferralOverrides,
+    MergeOverrides,
+    ReflectAttempt,
+    WarningOverrides,
+)
 from epimemer.storage.sqlite_adapter import SQLiteStorage
 from epimemer.storage.surrealdb_adapter import SurrealDBStorage
 from tests.postgres_store import clean_postgres_store
@@ -153,13 +159,12 @@ LABELS = ("works_for", "employed_by", "reported_in", "published_by")
 
 
 def _deterministic_factories(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
-    """Replace the id and clock factories in `epimemer.core.types` with counters.
+    """Make backend-generated ids and timestamps deterministic.
 
     Returns `reset(step)`, which the driver calls before applying a step to each
     store, so that whatever a backend mints during the step comes out the same
-    on both. Only `_new_id` and `_now` read these names, and every record this
-    test writes names its own id and timestamp, so the counters only ever reach
-    the edges a backend makes itself.
+    on both. The core factories stamp edges the backend creates. The storage
+    clock stamps completed reflect attempts.
     """
     state = {"step": 0, "made": 0}
 
@@ -177,6 +182,7 @@ def _deterministic_factories(monkeypatch: pytest.MonkeyPatch) -> Callable[[int],
 
     monkeypatch.setattr(core_types, "uuid4", next_uuid)
     monkeypatch.setattr(core_types, "datetime", StepClock)
+    monkeypatch.setattr(protocol, "datetime", StepClock)
     return reset
 
 
@@ -934,9 +940,17 @@ async def counters(step: Step) -> tuple[str, Script]:
             "set_reflect_counter",
             "set_backup_counter",
             "set_reflect_round",
+            "set_last_reflect_attempt",
             "complete_reflect_round",
         )
     )
+    if name == "set_last_reflect_attempt":
+        return _call(
+            name,
+            ReflectAttempt(
+                outcome="partial", at=_at(rng, step.i), not_reached=("split_candidates",)
+            ),
+        )
     if name.startswith("set_"):
         return _call(name, rng.randrange(50))
     return _call(name)
@@ -1213,6 +1227,7 @@ async def _reads(
 
     reads["get_reflect_counter"] = await store.get_reflect_counter()
     reads["get_reflect_round"] = await store.get_reflect_round()
+    reads["get_last_reflect_attempt"] = _comparable(await store.get_last_reflect_attempt())
     reads["get_deferral_overrides"] = _comparable(await store.get_deferral_overrides())
     reads["get_backup_counter"] = await store.get_backup_counter()
     reads["get_reflect_threshold_override"] = await store.get_reflect_threshold_override()

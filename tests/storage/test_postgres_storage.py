@@ -725,6 +725,24 @@ class TestAFailedTransactionLeavesNothing:
         assert await store.get_reflect_round() == 0
         assert (await store.complete_reflect_round()).reflect_round == 1
 
+    async def test_a_failure_recording_completion_rolls_back_the_round(self, store, monkeypatch):
+        adapter = _adapter()
+        await store.bump_reflect_counter()
+        original = adapter._set_state
+
+        async def failing(connection, g, key, value):
+            if key == adapter._LAST_REFLECT_ATTEMPT:
+                raise RuntimeError("could not write attempt")
+            await original(connection, g, key, value)
+
+        monkeypatch.setattr(adapter, "_set_state", failing)
+        with pytest.raises(RuntimeError, match="could not write attempt"):
+            await store.complete_reflect_round()
+
+        assert await store.get_reflect_counter() == 1
+        assert await store.get_reflect_round() == 0
+        assert await store.get_last_reflect_attempt() is None
+
     async def test_the_connection_is_usable_and_committed_after_a_rollback(self, store, another):
         reader = await another()
         await store.store_node(_Graph.topic)

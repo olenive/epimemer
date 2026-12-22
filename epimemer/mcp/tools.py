@@ -110,6 +110,7 @@ from epimemer.core.types import (
     with_description,
 )
 from epimemer.embeddings.protocol import EmbeddingProvider
+from epimemer.mcp import staleness
 from epimemer.mcp.config import (
     DEFAULT_IMPORTANCE_STEP,
     DEFAULT_RECORD_RETRIEVAL,
@@ -313,6 +314,7 @@ from epimemer.storage.protocol import (
     MergeOverrides,
     MergeSettings,
     PassagesCited,
+    ReflectAttempt,
     StorageBackend,
     TimelineConflict,
     WarningOverrides,
@@ -9482,6 +9484,44 @@ async def backup_graph(
     return result, ResponseMeta()
 
 
+async def reflect_attempt_for_warning(storage: StorageBackend) -> ReflectAttempt | None:
+    """Fetch optional history before a write so a slow lookup cannot hide its success."""
+    try:
+        return await storage.get_last_reflect_attempt()
+    except Exception:
+        logging.getLogger(__name__).exception("Could not read the last reflect attempt")
+        return None
+
+
+def with_reflect_warning(attempt: ReflectAttempt | None, result: dict) -> dict:
+    """Keep earlier warnings first and flag an unfinished attempt for the user."""
+    if attempt is None or attempt.outcome == "completed":
+        return result
+    if attempt.outcome == "timed_out":
+        message = (
+            f"The last `reflect` on this graph timed out on {attempt.at.date()}. "
+            "Tell the user before trying again. Do not tidy the graph by reading it through."
+        )
+    elif attempt.not_reached:
+        message = (
+            "The last `reflect` on this graph ran out of time. "
+            f"Try `reflect(only={json.dumps(attempt.not_reached)})` once. "
+            + _stalled_reflect_advice(attempt.not_reached, conditional=True)
+        )
+    else:
+        message = "The last `reflect` on this graph ran out of time. Tell the user."
+    entry = {
+        "kind": f"reflect_{attempt.outcome}",
+        "message": message,
+        "subjects": [],
+        "detail": attempt.model_dump(mode="json"),
+    }
+    warned = staleness.with_warning(result, entry)
+    warned["warning"] = warned["warnings"][0]["message"]
+    warned["notify_user"] = True
+    return warned
+
+
 async def graph_stats(
     storage: StorageBackend,
     *,
@@ -9549,7 +9589,7 @@ async def graph_stats(
         **await backup_pressure(storage, default_backup_threshold),
     }
     meta = ResponseMeta(nodes_returned=total_nodes, source_types=nodes_by_type)
-    return result, meta
+    return with_reflect_warning(await reflect_attempt_for_warning(storage), result), meta
 
 
 # --- Agents (REVIEW_MODE.md §2) ---

@@ -102,10 +102,12 @@ from epimemer.storage.protocol import (
     EdgeDirection,
     MergeOverrides,
     PassagesCited,
+    ReflectAttempt,
     ReflectCompletion,
     SchemaTooNew,
     TimelineConflict,
     WarningOverrides,
+    completed_reflect_attempt,
     normalize_for_storage,
     require_own_passages,
     validate_graph_name,
@@ -289,6 +291,7 @@ _BACKUP_COUNTER = "backup_counter"
 _REFLECT_THRESHOLD = "reflect_threshold_override"
 _BACKUP_THRESHOLD = "backup_threshold_override"
 _REFLECT_ROUND = "reflect_round"
+_LAST_REFLECT_ATTEMPT = "last_reflect_attempt"
 _MERGE_OVERRIDES = "merge_overrides"
 _DEFERRAL_OVERRIDES = "deferral_overrides"
 _WARNING_OVERRIDES = "warning_overrides"
@@ -834,6 +837,9 @@ async def _complete_round(connection: Connection, g: sql.Identifier) -> ReflectC
         reflect_round = await _bump(connection, g, _REFLECT_ROUND)
     else:
         reflect_round = int(await _state(connection, g, _REFLECT_ROUND) or 0)
+    await _set_state(
+        connection, g, _LAST_REFLECT_ATTEMPT, completed_reflect_attempt().model_dump(mode="json")
+    )
     return ReflectCompletion(stores_cleared=cleared, reflect_round=reflect_round)
 
 
@@ -2237,6 +2243,13 @@ class PostgresStorage:
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         return await self._atomic(_complete_round)
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        stored = await self._get_state(_LAST_REFLECT_ATTEMPT)
+        return None if stored is None else ReflectAttempt.model_validate(stored)
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        await self._put_state(_LAST_REFLECT_ATTEMPT, attempt.model_dump(mode="json"))
 
     async def _reset(self, key: str) -> int:
         return await self._atomic(lambda c, g: _reset(c, g, key))

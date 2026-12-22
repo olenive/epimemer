@@ -1225,13 +1225,15 @@ class TestACompletionThatLosesAWriteConflictIsRetried:
         moves once."""
         await store.bump_reflect_counter()
 
+        attempt = {"attempt": {"outcome": "completed", "at": "2026-12-21T00:00:00.000000Z"}}
         results = await asyncio.gather(
-            store._query(surrealdb_adapter._ROUND_COMPLETE),
-            store._query(surrealdb_adapter._ROUND_COMPLETE),
+            store._query(surrealdb_adapter._ROUND_COMPLETE, attempt),
+            store._query(surrealdb_adapter._ROUND_COMPLETE, attempt),
         )
 
         assert sorted(rows[0]["cleared"] for rows in results) == [0, 1]
         assert {rows[0]["reflect_round"] for rows in results} == {1}
+        assert (await store.get_last_reflect_attempt()).outcome == "completed"
 
     def _conflicting(self, store, monkeypatch, failures: int, message: str) -> list[str]:
         calls: list[str] = []
@@ -1271,6 +1273,7 @@ class TestACompletionThatLosesAWriteConflictIsRetried:
         monkeypatch.undo()
         assert await store.get_reflect_counter() == 1
         assert await store.get_reflect_round() == 0
+        assert await store.get_last_reflect_attempt() is None
 
     async def test_any_other_error_is_raised_at_once(self, store, monkeypatch):
         calls = self._conflicting(store, monkeypatch, failures=1, message="the disk is full")

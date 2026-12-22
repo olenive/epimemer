@@ -44,6 +44,7 @@ from epimemer.mcp.retrieval_records import (
 )
 from epimemer.mcp.types import ResponseMeta, ToolResponse
 from epimemer.pipelines.reflection.review import SIMILARITY_NOMINATION_THRESHOLD
+from epimemer.storage.protocol import ReflectAttempt
 from epimemer.visualization.event_bus import create_event_bus
 from epimemer.visualization.events import RetrievalRecorded
 from epimemer.visualization.exposure import on_loopback
@@ -522,7 +523,7 @@ async def _run_with_timeout(
     output_summary_fn: Callable[[dict, ResponseMeta], str],
     waits_for_user: bool = False,
     expected_graph: str | None = None,
-    on_timeout: Callable[[], str] | None = None,
+    on_timeout: Callable[[], Awaitable[str]] | None = None,
 ) -> str:
     """Run a tool coroutine with timeout, logging, and error handling.
 
@@ -564,6 +565,7 @@ async def _run_with_timeout(
     _mark_client_records_used(deps["config"])
     stale = _stale_warning(deps)
     summarise = output_summary_fn
+    deadline = None
     try:
         async with _graph_turn(deps, tool_name, waits_for_user):
             mismatch = (
@@ -583,34 +585,33 @@ async def _run_with_timeout(
                 # brings its own summary in.
                 summarise = _wrong_graph_summary
             else:
-                result, meta = await (
-                    coro() if timeout is None else asyncio.wait_for(coro(), timeout=timeout)
-                )
+                async with asyncio.timeout(timeout) as deadline:
+                    result, meta = await coro()
         latency = _elapsed_ms(start)
         _log(tool_name, input_summary, summarise(result, meta), meta)
         response_text = _build_response(result, meta, latency, stale)
         await _record_response(deps, tool_name, input_summary, response_text, meta)
         return response_text
-    except TimeoutError:
+    except Exception as e:
         latency = _elapsed_ms(start)
+        # A provider or the store may raise TimeoutError before our own limit.
+        if not (isinstance(e, TimeoutError) and deadline is not None and deadline.expired()):
+            _tool_logger.exception(f"{tool_name} failed: {e}")
+            meta = ResponseMeta(latency_ms=latency)
+            _log(tool_name, input_summary, "ERROR", meta, error=str(e))
+            return _error_response(str(e), latency, stale)
         error_msg = (
             f"{tool_name} timed out after {timeout}s. The user can raise the limit with "
             "`EPIMEMER_TOOL_TIMEOUT_SECONDS` or `tool_timeout_seconds` in their settings file. "
             "Tell the user."
         )
         if on_timeout is not None:
-            error_msg += " " + on_timeout()
+            error_msg += " " + await on_timeout()
+            latency = _elapsed_ms(start)
         _tool_logger.error(error_msg)
         meta = ResponseMeta(latency_ms=latency)
         _log(tool_name, input_summary, "TIMEOUT", meta, error=error_msg)
         return _error_response(error_msg, latency, stale)
-    except Exception as e:
-        latency = _elapsed_ms(start)
-        error_msg = f"{tool_name} failed: {e}"
-        _tool_logger.exception(error_msg)
-        meta = ResponseMeta(latency_ms=latency)
-        _log(tool_name, input_summary, "ERROR", meta, error=str(e))
-        return _error_response(str(e), latency, stale)
 
 
 # --- Tools ---
@@ -979,6 +980,7 @@ async def memory_store_decomposition(
         return refused
 
     async def _do() -> tuple[dict, ResponseMeta]:
+        attempt = await tools.reflect_attempt_for_warning(deps["storage"])
         result, meta = await tools.store_decomposition(
             document_id=document_id,
             segments=segments,
@@ -1006,7 +1008,7 @@ async def memory_store_decomposition(
         # acts: reflecting clears one, a successful backup clears the other.
         await deps["storage"].bump_backup_counter()
         result.update(await tools.backup_pressure(deps["storage"], deps["config"].backup_threshold))
-        return result, meta
+        return tools.with_reflect_warning(attempt, result), meta
 
     return await _run_with_timeout(
         "epimemer.store_decomposition",
@@ -2197,7 +2199,22 @@ async def memory_reflect(
     deps = ctx.lifespan_context
     progress = tools.ReflectProgress()
 
-    def _on_timeout() -> str:
+    async def _on_timeout() -> str:
+        # A graph switch may have taken the turn between cancellation and
+        # this report. Never write the previous graph's failure into the new one.
+        try:
+            async with asyncio.timeout(min(1.0, deps["config"].tool_timeout_seconds)):
+                async with _graph_turn(deps, "epimemer.reflect", False):
+                    if tools.wrong_graph(deps["storage"], expected_graph) is None:
+                        await deps["storage"].set_last_reflect_attempt(
+                            ReflectAttempt(
+                                outcome="timed_out",
+                                at=datetime.now(UTC),
+                                not_reached=progress.planned[progress.finished :],
+                            )
+                        )
+        except Exception:
+            _tool_logger.exception("Could not record the reflect timeout")
         running = (
             f"`{progress.running}` was running." if progress.running else "No phase was running."
         )
@@ -2208,6 +2225,9 @@ async def memory_reflect(
         )
 
     async def _do() -> tuple[dict, ResponseMeta]:
+        # Reserve the last tenth of the deadline for returning finished lists.
+        loop = asyncio.get_running_loop()
+        history_deadline = loop.time() + 0.9 * deps["config"].tool_timeout_seconds
         result, meta = await tools.reflect(
             progress=progress,
             only=only,
@@ -2223,10 +2243,38 @@ async def memory_reflect(
         )
         # A partial or selected pass must not age a deferral.
         if only is None and not result["partial"]:
+            # The counter and the completed attempt are one storage write.
             completion = await deps["storage"].complete_reflect_round()
             result["stores_since_last_reflect"] = completion.stores_cleared
         else:
-            result["stores_since_last_reflect"] = await deps["storage"].get_reflect_counter()
+            # History is useful on the next call, but losing it should never
+            # cost this one its nominations. Neither step changes the round.
+            storage = deps["storage"]
+            try:
+                async with asyncio.timeout_at(min(history_deadline, loop.time() + 1.0)):
+                    result["stores_since_last_reflect"] = await storage.get_reflect_counter()
+                    await storage.set_last_reflect_attempt(
+                        ReflectAttempt(
+                            outcome="partial" if result["partial"] else "completed",
+                            at=datetime.now(UTC),
+                            not_reached=tuple(result["not_reached"]),
+                        )
+                    )
+            except Exception:
+                _tool_logger.exception("Could not record the reflect attempt")
+                message = (
+                    "Epimemer could not confirm that it saved this reflect attempt. "
+                    "You can use the results. Tell the user that later warnings may be out of date."
+                )
+                entry = {
+                    "kind": "reflect_history_unavailable",
+                    "message": message,
+                    "subjects": [],
+                    "detail": {},
+                }
+                result = staleness.with_warning(result, entry)
+                result["warning"] = result["warnings"][0]["message"]
+                result["notify_user"] = True
         return result, meta
 
     return await _run_with_timeout(
@@ -2237,7 +2285,7 @@ async def memory_reflect(
         # The count of stores is graph state, so the log line takes it from the
         # result, which is built inside the call's turn and past the graph gate.
         lambda r, m: (
-            f"stores_since={r['stores_since_last_reflect']} partial={r['partial']}"
+            f"stores_since={r.get('stores_since_last_reflect', '?')} partial={r['partial']}"
             + "".join(
                 f" {label}={len(r[key])}"
                 for label, key in (
@@ -2501,6 +2549,7 @@ async def memory_apply_reflection(
         return refused
 
     async def _do() -> tuple[dict, ResponseMeta]:
+        attempt = await tools.reflect_attempt_for_warning(deps["storage"])
         result, meta = await tools.apply_reflection(
             storage=deps["storage"],
             embedding_provider=deps["embedding_provider"],
@@ -2528,7 +2577,7 @@ async def memory_apply_reflection(
         # right place to see that a backup is due — but the counter counts
         # stores, and this is not one.
         result.update(await tools.backup_pressure(deps["storage"], deps["config"].backup_threshold))
-        return result, meta
+        return tools.with_reflect_warning(attempt, result), meta
 
     return await _run_with_timeout(
         "epimemer.apply_reflection",

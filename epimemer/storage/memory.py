@@ -53,8 +53,10 @@ from epimemer.storage.protocol import (
     EdgeDirection,
     MergeOverrides,
     PassagesCited,
+    ReflectAttempt,
     ReflectCompletion,
     WarningOverrides,
+    completed_reflect_attempt,
     next_timeline_version,
     normalize_for_storage,
     require_own_passages,
@@ -172,6 +174,7 @@ class _GraphStore:
     # Reflects that completed with at least one store since the previous
     # reflect: the clock a deferral is measured on.
     reflect_round: int = 0
+    last_reflect_attempt: ReflectAttempt | None = None
     merge_overrides: MergeOverrides = field(default_factory=MergeOverrides)
     deferral_overrides: DeferralOverrides = field(default_factory=DeferralOverrides)
     warning_overrides: WarningOverrides = field(default_factory=WarningOverrides)
@@ -1276,10 +1279,17 @@ class InMemoryStorage:
         # loop itself.
         g = self._g
         cleared = g.stores_since_reflect
+        g.last_reflect_attempt = completed_reflect_attempt()
         g.stores_since_reflect = 0
         if cleared > 0:
             g.reflect_round += 1
         return ReflectCompletion(stores_cleared=cleared, reflect_round=g.reflect_round)
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        return self._g.last_reflect_attempt
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        self._g.last_reflect_attempt = attempt
 
     # --- Backup bookkeeping ---
 

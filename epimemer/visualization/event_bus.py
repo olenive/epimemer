@@ -24,6 +24,7 @@ import logging
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from contextvars import Context
 from typing import Any, Protocol
 
 from epimemer.visualization.events import Event, EventCategory
@@ -153,6 +154,19 @@ class InProcessEventBus:
         tasks = [self._safe_call(handler, event) for _, handler in self._matching(event)]
         if tasks:
             await asyncio.gather(*tasks)
+
+    def publish_nowait(self, event: Event) -> None:
+        """Start delivery now without waiting on a subscriber after a commit."""
+        for _, handler in list(self._matching(event)):
+            # Run synchronous subscribers immediately. A task that outlives this
+            # call must not inherit the caller's turn over the active graph.
+            task = asyncio.create_task(
+                self._safe_call(handler, event), eager_start=True, context=Context()
+            )
+            if not task.done():
+                # The timer holds a reference until delivery ends or times out.
+                timer = asyncio.get_running_loop().call_later(1.0, task.cancel)
+                task.add_done_callback(lambda _, handle=timer: handle.cancel())
 
     @asynccontextmanager
     async def ordered_publisher(self) -> AsyncIterator[Callable[[Event], None]]:

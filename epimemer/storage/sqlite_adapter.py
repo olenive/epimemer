@@ -84,10 +84,12 @@ from epimemer.storage.protocol import (
     EdgeDirection,
     MergeOverrides,
     PassagesCited,
+    ReflectAttempt,
     ReflectCompletion,
     SchemaTooNew,
     TimelineConflict,
     WarningOverrides,
+    completed_reflect_attempt,
     normalize_for_storage,
     require_own_passages,
     validate_graph_name,
@@ -239,6 +241,7 @@ _BACKUP_COUNTER = "backup_counter"
 _REFLECT_THRESHOLD = "reflect_threshold_override"
 _BACKUP_THRESHOLD = "backup_threshold_override"
 _REFLECT_ROUND = "reflect_round"
+_LAST_REFLECT_ATTEMPT = "last_reflect_attempt"
 _MERGE_OVERRIDES = "merge_overrides"
 _DEFERRAL_OVERRIDES = "deferral_overrides"
 _WARNING_OVERRIDES = "warning_overrides"
@@ -659,8 +662,8 @@ def _complete_round(connection: sqlite3.Connection) -> ReflectCompletion:
     """Zero the reflect counter and advance the round if it was above zero.
 
     One `BEGIN IMMEDIATE` transaction, so the write lock is held from the read
-    of the counter to the write of the round, and an error part-way rolls both
-    back.
+    of the counter through the completion record. An error rolls back all three
+    writes.
     """
     with _transaction(connection):
         cleared = int(_state(connection, _REFLECT_COUNTER) or 0)
@@ -669,6 +672,9 @@ def _complete_round(connection: sqlite3.Connection) -> ReflectCompletion:
         if cleared > 0:
             reflect_round += 1
             _set_state(connection, _REFLECT_ROUND, reflect_round)
+        _set_state(
+            connection, _LAST_REFLECT_ATTEMPT, completed_reflect_attempt().model_dump(mode="json")
+        )
     return ReflectCompletion(stores_cleared=cleared, reflect_round=reflect_round)
 
 
@@ -1771,6 +1777,13 @@ class SQLiteStorage:
 
     async def complete_reflect_round(self) -> ReflectCompletion:
         return _complete_round(self._db)
+
+    async def get_last_reflect_attempt(self) -> ReflectAttempt | None:
+        stored = _state(self._db, _LAST_REFLECT_ATTEMPT)
+        return None if stored is None else ReflectAttempt.model_validate(stored)
+
+    async def set_last_reflect_attempt(self, attempt: ReflectAttempt) -> None:
+        _set_state(self._db, _LAST_REFLECT_ATTEMPT, attempt.model_dump(mode="json"))
 
     # --- Backup bookkeeping ---
 

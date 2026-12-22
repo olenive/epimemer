@@ -67,11 +67,13 @@ from epimemer.core.types import (
 from epimemer.mcp import tools
 from epimemer.pipelines.segmentation.record import cut_record, recut_record
 from epimemer.pipelines.timeline.functions import add_timepoint
+from epimemer.pipelines.transfer import bundle_bytes, export_graph
 from epimemer.storage.memory import InMemoryStorage
 from epimemer.storage.protocol import (
     DeferralOverrides,
     MergeOverrides,
     PassagesCited,
+    ReflectAttempt,
     TimelineConflict,
 )
 from epimemer.storage.sqlite_adapter import SQLiteStorage
@@ -1719,6 +1721,86 @@ class TestReflectCounter:
 
         await store.switch_database(original)
         assert await store.get_reflect_counter() == 2
+
+
+class TestReflectAttempt:
+    async def test_only_the_latest_attempt_is_kept(self, store):
+        assert await store.get_last_reflect_attempt() is None
+        at = datetime(2026, 12, 21, tzinfo=UTC)
+        for outcome, missing in (
+            ("timed_out", ("pending_review", "archival_candidates")),
+            ("partial", ("archival_candidates",)),
+            ("completed", ()),
+        ):
+            attempt = ReflectAttempt(outcome=outcome, at=at, not_reached=missing)
+            await store.set_last_reflect_attempt(attempt)
+            assert await store.get_last_reflect_attempt() == attempt
+            at += timedelta(microseconds=1)
+
+    @pytest.mark.parametrize(
+        ("timestamp", "rendered"),
+        [
+            ("2026-12-21T16:00:00", "2026-12-21T16:00:00.000000Z"),
+            ("2026-12-21T17:00:00.000005+01:00", "2026-12-21T16:00:00.000005Z"),
+        ],
+    )
+    async def test_timestamp_is_utc_to_the_microsecond(self, store, timestamp, rendered):
+        attempt = ReflectAttempt(outcome="completed", at=datetime.fromisoformat(timestamp))
+        assert attempt.model_dump(mode="json")["at"] == rendered
+        await store.set_last_reflect_attempt(attempt)
+        saved = await store.get_last_reflect_attempt()
+        assert saved.at == datetime.fromisoformat(rendered)
+
+    async def test_attempts_are_per_graph(self, store):
+        original = store.current_database
+        at = datetime(2026, 12, 21, tzinfo=UTC)
+        failed = ReflectAttempt(outcome="timed_out", at=at)
+        await store.set_last_reflect_attempt(failed)
+
+        await store.switch_database("other_graph")
+        assert await store.get_last_reflect_attempt() is None
+        await store.set_last_reflect_attempt(ReflectAttempt(outcome="completed", at=at))
+
+        await store.switch_database(original)
+        assert await store.get_last_reflect_attempt() == failed
+
+    async def test_recording_keeps_the_counter_and_round(self, store):
+        await store.bump_reflect_counter()
+        await store.set_reflect_round(3)
+        assert await store.get_last_reflect_attempt() is None
+        attempt = ReflectAttempt(outcome="completed", at=datetime(2026, 12, 21, tzinfo=UTC))
+        await store.set_last_reflect_attempt(attempt)
+        assert await store.get_reflect_counter() == 1
+        assert await store.get_reflect_round() == 3
+
+    @pytest.mark.parametrize("stores", [0, 2])
+    async def test_completing_a_round_records_success(self, store, stores):
+        previous = ReflectAttempt(
+            outcome="partial", at=datetime(2026, 12, 21, tzinfo=UTC), not_reached=("similar_pairs",)
+        )
+        await store.set_last_reflect_attempt(previous)
+        await store.set_reflect_counter(stores)
+        before = datetime.now(UTC)
+        await store.complete_reflect_round()
+        after = datetime.now(UTC)
+        saved = await store.get_last_reflect_attempt()
+        assert saved.outcome == "completed"
+        assert saved.not_reached == ()
+        assert before <= saved.at <= after
+
+    async def test_attempt_is_omitted_from_the_bundle(self, store):
+        at = datetime(2026, 12, 21, tzinfo=UTC)
+
+        async def exported():
+            return bundle_bytes(
+                await export_graph(
+                    store, embedding_provider="mock", embedding_model_id="mock", exported_at=at
+                )
+            )
+
+        before = await exported()
+        await store.set_last_reflect_attempt(ReflectAttempt(outcome="timed_out", at=at))
+        assert await exported() == before
 
 
 class TestAZeroVectorScoresZero:
